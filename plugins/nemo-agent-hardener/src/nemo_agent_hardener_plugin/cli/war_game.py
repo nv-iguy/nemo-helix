@@ -14,9 +14,11 @@ from nemo_agent_hardener_plugin.cli._shared import (
     api_errors,
     command_context,
     follow_job,
+    load_recon_profile,
     models_from_flags,
     validated_defenders,
     validated_intensity,
+    validated_probes,
     wait_for_job,
 )
 from nemo_agent_hardener_plugin.config import missing_secrets
@@ -62,6 +64,18 @@ def register(app: typer.Typer) -> None:
             None,
             "--attack-intensity",
             help=f"Attacker (garak) effort preset: {', '.join(ATTACK_INTENSITIES)}. Requires --manifest-id.",
+        ),
+        probe: list[str] = typer.Option(
+            None,
+            "--probe",
+            help="Garak probe for this run, repeatable (agent_breaker, tool_chain). Requires --manifest-id. "
+            "tool_chain also needs --recon-profile.",
+        ),
+        recon_profile: str | None = typer.Option(
+            None,
+            "--recon-profile",
+            help="JSON object, or a path to one, with agent_purpose and tools[{name, description}] for "
+            "tool_chain. Requires --manifest-id.",
         ),
         port: int | None = typer.Option(
             None, "--port", help="Override the victim port for this run only. Requires --manifest-id."
@@ -168,6 +182,8 @@ def register(app: typer.Typer) -> None:
                 port=port,
                 defenders=validated_defenders(list(defender or [])),
                 attack_intensity=validated_intensity(attack_intensity),
+                probes=validated_probes(list(probe or [])),
+                recon_profile=load_recon_profile(recon_profile),
                 replay_hitlog_fileset=replay_hitlog,
                 models=models_from_flags(
                     attack_model=attack_model,

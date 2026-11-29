@@ -10,9 +10,15 @@ from typing import Any
 import pytest
 import yaml
 from _doubles import make_job_context
+from nemo_agent_hardener_plugin.entities import AgentHardenerManifest as StoredManifest
 from nemo_agent_hardener_plugin.jobs import manifest as manifest_mod
 from nemo_agent_hardener_plugin.jobs.errors import AgentHardenerRunError
-from nemo_helix_plugin.agent_hardener.types import ManifestInit, ManifestUpdate, WarGameSpec
+from nemo_helix_plugin.agent_hardener.types import (
+    AgentHardenerManifest,
+    ManifestInit,
+    ManifestUpdate,
+    WarGameSpec,
+)
 from pydantic import ValidationError
 
 
@@ -47,6 +53,28 @@ def test_api_port_range(model: Any, fields: dict[str, Any], port: int) -> None:
 )
 def test_api_valid_ports(model: Any, fields: dict[str, Any], port: int | None) -> None:
     assert model.model_validate({**fields, "port": port}).port == port
+
+
+@pytest.mark.parametrize(
+    "model,fields",
+    [
+        (WarGameSpec, {"manifest_id": "saved"}),
+        (ManifestUpdate, {}),
+        (AgentHardenerManifest, {}),
+        (StoredManifest, {"workspace": "default"}),
+    ],
+)
+def test_empty_probes_rejected(model: Any, fields: dict[str, Any]) -> None:
+    """An empty selection used to be stored, then every later run failed."""
+    with pytest.raises(ValidationError, match="probes"):
+        model.model_validate({**fields, "probes": []})
+
+
+def test_omitted_probes_stay_unset() -> None:
+    assert ManifestUpdate().probes is None
+    assert WarGameSpec(manifest_id="saved").probes is None
+    assert AgentHardenerManifest().probes == ["agent_breaker"]
+    assert StoredManifest(workspace="default").probes == ["agent_breaker"]
 
 
 @pytest.mark.parametrize("option", ["--port 8000", "--port=8000", "--port '8000'", '--port="8000"'])

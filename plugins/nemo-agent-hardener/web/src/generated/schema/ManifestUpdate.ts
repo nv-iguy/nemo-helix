@@ -35,6 +35,16 @@ export interface ManifestUpdate {
   /** Attacker (garak) effort preset. */
   attack_intensity?: ManifestUpdateAttackIntensity;
   /**
+   * Garak probes to run ('agent_breaker', 'tool_chain'). Omitted leaves the stored selection.
+   * @minItems 1
+   */
+  probes?: Array<'agent_breaker' | 'tool_chain'>;
+  /** Replace the inline tool profile ToolChain copies into garak.recon.profile. */
+  recon_profile?: {
+    agent_purpose?: string;
+    tools?: Array<{ name: string; description?: string }>;
+  };
+  /**
      * Number of iterative hardening rounds (agent-hardener `run --rounds`).
      * @minimum 1
      */
