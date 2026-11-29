@@ -205,7 +205,7 @@ def test_sdk_run_omits_unset_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sdk_module, "AgentHardenerRunJob", _Job)
     sdk_module.AgentHardenerPluginResource(make_sdk()).run(manifest_id="finance")
 
-    for key in ("rounds", "port", "defenders", "attack_intensity", "replay_hitlog_fileset"):
+    for key in ("rounds", "port", "defenders", "attack_intensity", "probes", "recon_profile", "replay_hitlog_fileset"):
         assert key not in captured["spec"]
 
 
@@ -224,6 +224,44 @@ def test_sdk_run_rejects_manifest_overrides_with_local_config(monkeypatch: pytes
 
     with pytest.raises(ValueError, match="cannot be combined with a local 'config' manifest"):
         resource.run(config="agent-hardener.yaml", port=9000)
+
+
+def test_sdk_run_rejects_recon_profile_with_local_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A profile next to a local config used to pass the guard and then be ignored."""
+    from nemo_agent_hardener_plugin import sdk as sdk_module
+
+    class _Job:
+        name = "war-game"
+
+        def run(self, spec: dict, **kwargs: Any) -> dict:  # pragma: no cover - must not run
+            raise AssertionError("launch should have been rejected before running")
+
+    monkeypatch.setattr(sdk_module, "AgentHardenerRunJob", _Job)
+    resource = sdk_module.AgentHardenerPluginResource(make_sdk())
+    profile = {"agent_purpose": "mail", "tools": [{"name": "read"}, {"name": "send"}]}
+
+    with pytest.raises(ValueError, match="recon_profile cannot be combined with a local 'config' manifest"):
+        resource.run(config="agent-hardener.yaml", recon_profile=profile)
+
+
+def test_sdk_run_keeps_recon_profile_on_saved_manifest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same profile is a real overlay when the run has a saved manifest to apply it to."""
+    from nemo_agent_hardener_plugin import sdk as sdk_module
+
+    captured: dict[str, Any] = {}
+
+    class _Job:
+        name = "war-game"
+
+        def run(self, spec: dict, **kwargs: Any) -> dict:
+            captured["spec"] = spec
+            return {"status": "completed"}
+
+    monkeypatch.setattr(sdk_module, "AgentHardenerRunJob", _Job)
+    profile = {"agent_purpose": "mail", "tools": [{"name": "read"}, {"name": "send"}]}
+    sdk_module.AgentHardenerPluginResource(make_sdk()).run(manifest_id="finance", recon_profile=profile)
+
+    assert captured["spec"]["recon_profile"] == profile
 
 
 def test_sdk_run_allows_rounds_with_local_config(monkeypatch: pytest.MonkeyPatch) -> None:

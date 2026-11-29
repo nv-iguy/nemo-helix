@@ -76,6 +76,16 @@ export interface AgentHardenerManifest {
   /** Attacker (garak) effort preset, materialized into the manifest's garak block at run time. */
   attack_intensity?: AgentHardenerManifestAttackIntensity;
   /**
+   * Garak probes to run. tool_chain needs recon_profile with at least two tools.
+   * @minItems 1
+   */
+  probes?: Array<'agent_breaker' | 'tool_chain'>;
+  /** Inline tool profile for tool_chain, copied into garak.recon.profile at run time. */
+  recon_profile?: {
+    agent_purpose?: string;
+    tools?: Array<{ name: string; description?: string }>;
+  };
+  /**
      * Number of iterative attack/defend/validate hardening rounds; passed to agent-hardener's `run --rounds` at run time.
      * @minimum 1
      */

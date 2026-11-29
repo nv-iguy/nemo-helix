@@ -9,8 +9,10 @@ are each one decision rather than one per command module.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
-from typing import get_args
+from pathlib import Path
+from typing import Any, get_args
 
 import typer
 from nemo_agent_hardener_plugin.cli import checks
@@ -26,11 +28,12 @@ from nemo_agent_hardener_plugin.model_config import (
     effective_safety,
 )
 from nemo_agent_hardener_plugin.sdk import AgentHardenerPluginResource
-from nemo_helix_plugin.agent_hardener.types import JsonMap, JsonValue
+from nemo_helix_plugin.agent_hardener.types import JsonMap, JsonValue, ProbeName
 from nemo_helix_plugin.client.adapter import SyncHelixClient
 
 # The entity's own Literal is the single source of truth for the valid presets.
 ATTACK_INTENSITIES: tuple[str, ...] = get_args(AgentHardenerManifest.model_fields["attack_intensity"].annotation)
+PROBE_NAMES: tuple[str, ...] = get_args(ProbeName)
 
 
 @dataclass(frozen=True)
@@ -202,6 +205,41 @@ def merge_models(stored: JsonMap | None, chosen: dict[str, dict[str, str]]) -> d
     for group, fields in chosen.items():
         merged[group] = {**merged.get(group, {}), **fields}
     return merged
+
+
+def validated_probes(values: list[str]) -> list[str] | None:
+    """Reject unknown probe keys, which the job would otherwise refuse only after the run started."""
+    if not values:
+        return None
+    unknown = [value for value in values if value not in PROBE_NAMES]
+    if unknown:
+        choices = ", ".join(PROBE_NAMES)
+        typer.secho(f"Error: unknown probe {', '.join(unknown)!r}; choose from {choices}.", fg="red")
+        raise typer.Exit(code=1)
+    chosen: list[str] = []
+    for value in values:
+        if value not in chosen:
+            chosen.append(value)
+    return chosen
+
+
+def load_recon_profile(value: str | None) -> dict[str, Any] | None:
+    """Parse ``--recon-profile`` from a JSON object or a path to one."""
+    if value is None:
+        return None
+    text = value
+    path = Path(value)
+    if path.is_file():
+        text = path.read_text(encoding="utf-8")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        typer.secho(f"Error: --recon-profile must be JSON or a path to a JSON file ({exc}).", fg="red")
+        raise typer.Exit(code=1) from exc
+    if not isinstance(parsed, dict):
+        typer.secho("Error: --recon-profile must be a JSON object.", fg="red")
+        raise typer.Exit(code=1)
+    return parsed
 
 
 def validated_defenders(values: list[str]) -> list[str] | None:

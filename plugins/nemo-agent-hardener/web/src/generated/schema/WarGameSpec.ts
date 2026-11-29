@@ -37,6 +37,14 @@ export interface WarGameSpec {
   port?: number;
   defenders?: string[];
   attack_intensity?: string;
+  /**
+   * @minItems 1
+   */
+  probes?: Array<'agent_breaker' | 'tool_chain'>;
+  recon_profile?: {
+    agent_purpose?: string;
+    tools?: Array<{ name: string; description?: string }>;
+  };
   rounds?: number;
   validate_only?: boolean;
   defense_guardrails?: string;

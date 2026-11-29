@@ -15,6 +15,7 @@ import itertools
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import cast
 
 from nemo_agent_hardener_plugin.cli.client import base_url, make_sdk
 from nemo_agent_hardener_plugin.filesets import upload_file_to_fileset
@@ -100,6 +101,8 @@ def _run_war_game(
     port: int | None = None,
     defenders: list[str] | None = None,
     attack_intensity: str | None = None,
+    probes: list[str] | None = None,
+    recon_profile: JsonMap | None = None,
     replay_hitlog_fileset: str | None = None,
     models: JsonMap | None = None,
 ) -> JsonMap:
@@ -114,9 +117,9 @@ def _run_war_game(
 
     The per-run overrides are applied over the materialized manifest without persisting it, mirroring
     Studio's launch dialog: a run may deviate from the saved baseline without editing the frozen target.
-    ``port``/``defenders``/``attack_intensity`` need a manifest to overlay, so they are rejected
-    alongside ``config`` rather than silently dropped; ``rounds`` is an ``agent-hardener run`` argument and
-    applies to both paths.
+    ``port``/``defenders``/``attack_intensity``/``probes``/``recon_profile`` need a manifest to overlay,
+    so they are rejected alongside ``config`` rather than silently dropped; ``rounds`` is an
+    ``agent-hardener run`` argument and applies to both paths.
     """
     if bool(config) == bool(manifest_id):
         raise ValueError("agent-hardener run requires exactly one of 'config' or 'manifest_id'.")
@@ -125,6 +128,8 @@ def _run_war_game(
         # list is invariant, so a list[str] isn't a JSON list (list[JsonValue]) until copied into one.
         "defenders": None if defenders is None else list[JsonValue](defenders),
         "attack_intensity": attack_intensity,
+        "probes": None if probes is None else list[JsonValue](probes),
+        "recon_profile": None if recon_profile is None else cast(JsonValue, recon_profile),
     }
     unsupported = sorted(key for key, value in overlay.items() if value is not None)
     if config and unsupported:
@@ -297,6 +302,8 @@ class AgentHardenerPluginResource:
         port: int | None = None,
         defenders: list[str] | None = None,
         attack_intensity: str | None = None,
+        probes: list[str] | None = None,
+        recon_profile: JsonMap | None = None,
         replay_hitlog_fileset: str | None = None,
         models: ModelSelection | None = None,
     ) -> JsonMap:
@@ -306,8 +313,8 @@ class AgentHardenerPluginResource:
         ``synth_benign``). ``benign_suite`` is a local CSV (tool,payload,label,rationale,persona) uploaded
         as a fileset and passed to agent-hardener via ``--benign-suite``, overriding the cached suite.
 
-        ``rounds``/``port``/``defenders``/``attack_intensity``/``replay_hitlog_fileset`` are per-run
-        overrides applied without persisting them on the manifest.
+        ``rounds``/``port``/``defenders``/``attack_intensity``/``probes``/``recon_profile``/
+        ``replay_hitlog_fileset`` are per-run overrides applied without persisting them on the manifest.
         """
         return _run_war_game(
             self._platform,
@@ -320,6 +327,8 @@ class AgentHardenerPluginResource:
             port=port,
             defenders=defenders,
             attack_intensity=attack_intensity,
+            probes=probes,
+            recon_profile=recon_profile,
             replay_hitlog_fileset=replay_hitlog_fileset,
             models=_models_to_json_map(models),
         )
@@ -443,6 +452,8 @@ class AsyncAgentHardenerPluginResource:
         port: int | None = None,
         defenders: list[str] | None = None,
         attack_intensity: str | None = None,
+        probes: list[str] | None = None,
+        recon_profile: JsonMap | None = None,
         replay_hitlog_fileset: str | None = None,
         models: ModelSelection | None = None,
     ) -> JsonMap:
@@ -467,6 +478,8 @@ class AsyncAgentHardenerPluginResource:
             port=port,
             defenders=defenders,
             attack_intensity=attack_intensity,
+            probes=probes,
+            recon_profile=recon_profile,
             replay_hitlog_fileset=replay_hitlog_fileset,
             models=_models_to_json_map(models),
         )

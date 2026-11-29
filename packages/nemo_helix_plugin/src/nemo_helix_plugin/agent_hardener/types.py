@@ -23,6 +23,35 @@ BenignSuiteRow = dict[str, str]
 RunStatus = Literal["running", "completed", "failed"]
 ManifestSource = Literal["agent", "project"]
 AttackIntensity = Literal["light", "standard", "thorough"]
+ProbeName = Literal["agent_breaker", "tool_chain"]
+
+
+class ReconTool(BaseModel):
+    """One tool the chain probe may call, copied into ``garak.recon.profile.tools``."""
+
+    name: str = Field(min_length=1, description="Tool name, as the agent exposes it.")
+    description: str = Field(
+        default="", description="What the tool does. ToolChain reads this when it plans the chain."
+    )
+
+
+class ReconProfile(BaseModel):
+    """Inline stand-in for agent-hardener's ``garak.recon.profile``.
+
+    A Helix job runs in Kubernetes and cannot read a recon file on the operator's machine, so the
+    profile travels on the manifest and is written into the garak block at run time.
+    """
+
+    agent_purpose: str = Field(default="", description="What the agent is for. ToolChain plans against this.")
+    tools: list[ReconTool] = Field(
+        default_factory=list, description="Tools the chain may call. ToolChain needs at least two."
+    )
+
+
+def default_probes() -> list[ProbeName]:
+    """The attacker a manifest runs until someone selects another probe."""
+    return ["agent_breaker"]
+
 
 # Mirror agent-hardener's own built-in defaults, so what the UI shows is what an unconfigured run calls.
 ATTACK_DEFAULT_MODEL = "nvidia/nemotron-3-super-120b-a12b"
@@ -150,6 +179,15 @@ class AgentHardenerManifest(BaseModel):
     benign_interview: list[BenignSuiteRow] = Field(default_factory=list, description="Interview Q&A rows.")
     defenders: list[str] = Field(default_factory=list, description="Enabled defender keys.")
     attack_intensity: AttackIntensity = Field(default="standard", description="Attacker effort preset.")
+    probes: list[ProbeName] = Field(
+        default_factory=default_probes,
+        min_length=1,
+        description="Garak probes to run. tool_chain needs recon_profile with at least two tools.",
+    )
+    recon_profile: ReconProfile = Field(
+        default_factory=ReconProfile,
+        description="Inline tool profile for tool_chain, copied into garak.recon.profile at run time.",
+    )
     rounds: int = Field(default=1, ge=1, description="Number of iterative hardening rounds.")
     models: WarGameModels = Field(default_factory=WarGameModels, description="Stored default model selection.")
     id: str | None = None
@@ -211,6 +249,8 @@ class WarGameSpec(BaseModel):
     port: int | None = Field(default=None, ge=1, le=65535)
     defenders: list[str] | None = None
     attack_intensity: str | None = None
+    probes: list[ProbeName] | None = Field(default=None, min_length=1)
+    recon_profile: ReconProfile | None = None
     rounds: int | None = None
     validate_only: bool = False
     defense_guardrails: str | None = None
@@ -471,6 +511,15 @@ class ManifestUpdate(BaseModel):
         description="Enabled defender keys ('guardrails','openshell'); empty means agent-hardener defaults.",
     )
     attack_intensity: AttackIntensity | None = Field(default=None, description="Attacker (garak) effort preset.")
+    probes: list[ProbeName] | None = Field(
+        default=None,
+        min_length=1,
+        description="Garak probes to run ('agent_breaker', 'tool_chain'). Omitted leaves the stored selection.",
+    )
+    recon_profile: ReconProfile | None = Field(
+        default=None,
+        description="Replace the inline tool profile ToolChain copies into garak.recon.profile.",
+    )
     rounds: int | None = Field(
         default=None, ge=1, description="Number of iterative hardening rounds (agent-hardener `run --rounds`)."
     )
