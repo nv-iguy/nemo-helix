@@ -553,6 +553,10 @@ async def update_manifest(
         existing.defenders = body.defenders
     if body.attack_intensity is not None:
         existing.attack_intensity = body.attack_intensity
+    if body.probes is not None:
+        existing.probes = list(body.probes)
+    if body.recon_profile is not None:
+        existing.recon_profile = body.recon_profile
     if body.rounds is not None:
         existing.rounds = body.rounds
     if body.models is not None:

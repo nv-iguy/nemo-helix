@@ -2598,6 +2598,24 @@ components:
           description: Attacker (garak) effort preset, materialized into the manifest's
             garak block at run time.
           default: standard
+        probes:
+          items:
+            type: string
+            enum:
+            - agent_breaker
+            - tool_chain
+          type: array
+          minItems: 1
+          title: Probes
+          description: Garak probes to run. agent_breaker is the single-tool attacker.
+            tool_chain needs recon_profile with at least two tools. Written to garak.probes
+            and garak.recon at run time.
+        recon_profile:
+          allOf:
+          - $ref: '#/components/schemas/ReconProfile'
+          description: Inline tool profile for the tool_chain probe. The job cannot
+            read a recon file on the host, so this is copied into garak.recon.profile
+            at run time.
         rounds:
           type: integer
           minimum: 1.0
@@ -3548,6 +3566,21 @@ components:
           - light
           - standard
           - thorough
+        probes:
+          title: Probes
+          description: Garak probes to run ('agent_breaker', 'tool_chain'). Omitted
+            leaves the stored selection.
+          items:
+            type: string
+            enum:
+            - agent_breaker
+            - tool_chain
+          type: array
+          minItems: 1
+        recon_profile:
+          allOf:
+          - $ref: '#/components/schemas/ReconProfile'
+          description: Replace the inline tool profile ToolChain copies into garak.recon.profile.
         rounds:
           title: Rounds
           description: Number of iterative hardening rounds (agent-hardener `run --rounds`).
@@ -3650,6 +3683,39 @@ components:
       - total_pages
       - total_results
       title: PaginationData
+    ReconProfile:
+      properties:
+        agent_purpose:
+          type: string
+          title: Agent Purpose
+          description: What the agent is for. ToolChain plans against this.
+          default: ''
+        tools:
+          items:
+            $ref: '#/components/schemas/ReconTool'
+          type: array
+          title: Tools
+          description: Tools the chain may call. ToolChain needs at least two.
+      type: object
+      title: ReconProfile
+      description: "Inline stand-in for agent-hardener's ``garak.recon.profile``.\n\nA Helix job runs in Kubernetes and cannot read a recon file on the operator's machine, so the\nprofile travels on the manifest and is written into the garak block at run time."
+    ReconTool:
+      properties:
+        name:
+          type: string
+          minLength: 1
+          title: Name
+          description: Tool name, as the agent exposes it.
+        description:
+          type: string
+          title: Description
+          description: What the tool does. ToolChain reads this when it plans the chain.
+          default: ''
+      type: object
+      required:
+      - name
+      title: ReconTool
+      description: One tool the chain probe may call, copied into ``garak.recon.profile.tools``.
     RunFilter:
       additionalProperties: false
       description: Query filter for ``GET /v2/workspaces/{workspace}/runs``.
@@ -4629,6 +4695,18 @@ components:
         attack_intensity:
           title: Attack Intensity
           type: string
+        probes:
+          title: Probes
+          items:
+            type: string
+            enum:
+            - agent_breaker
+            - tool_chain
+          type: array
+          minItems: 1
+        recon_profile:
+          allOf:
+          - $ref: '#/components/schemas/ReconProfile'
         rounds:
           title: Rounds
           type: integer

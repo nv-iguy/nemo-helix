@@ -14,7 +14,7 @@ import re
 import shlex
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import yaml
 from nemo_agent_hardener_plugin.agent_resolver import (
@@ -29,6 +29,7 @@ from nemo_agent_hardener_plugin.entities import AGENT_HARDENER_MANIFEST_TYPE
 from nemo_agent_hardener_plugin.filesets import delete_fileset_by_id, download_and_extract_project, upload_project_dir
 from nemo_agent_hardener_plugin.jobs import _common
 from nemo_agent_hardener_plugin.jobs.errors import CATEGORY_FILESET, CATEGORY_MANIFEST, AgentHardenerRunError
+from nemo_helix_plugin.agent_hardener.types import ProbeName
 from nemo_helix_plugin.client.adapter import client_from_platform
 from nemo_helix_plugin.client.client import NemoClient
 from nemo_helix_plugin.client.errors import ConflictError, NotFoundError
@@ -45,12 +46,16 @@ logger = logging.getLogger(__name__)
 _RELAY_PLUGINS_UPLOAD_DEST = "/etc/nemo-relay/plugins.toml"
 
 
-# Attacker effort presets → garak knobs written into the manifest's top-level `garak:` block.
-# "standard" is omitted so agent-hardener's own defaults apply.
+# Attacker effort presets → garak knobs merged into the manifest's top-level `garak:` block.
+# "standard" is omitted so agent-hardener's own defaults apply. Merged, not assigned: a preset must
+# not wipe recon or any other garak key already on the manifest. agent-hardener hands each probe only
+# the knobs it takes, so a preset needs no per-probe split here.
 INTENSITY_GARAK: dict[str, dict[str, int]] = {
     "light": {"generations": 1, "max_attempts_per_tool": 1},
     "thorough": {"generations": 5, "max_attempts_per_tool": 10},
 }
+
+PROBE_NAMES: tuple[str, ...] = get_args(ProbeName)
 
 # Defender override entries mirroring agent_hardener.manifest._default_defenders (name + implementation +
 # capabilities — agent-hardener's SessionConfig validator requires a non-empty `capabilities`). Selecting a
@@ -106,6 +111,48 @@ def _with_safety_llm(entries: list[dict[str, Any]], safety_model: str) -> list[d
     ]
 
 
+def _selected_probes(data: dict[str, Any]) -> list[str]:
+    """The probes this run should launch. Missing means the engine default, a single AgentBreaker."""
+    raw = data.get("probes")
+    if raw is None:
+        return ["agent_breaker"]
+    if not isinstance(raw, list) or not raw or any(not isinstance(name, str) for name in raw):
+        raise AgentHardenerRunError(CATEGORY_MANIFEST, f"probes must list at least one of {', '.join(PROBE_NAMES)}.")
+    unknown = [name for name in raw if name not in PROBE_NAMES]
+    if unknown:
+        raise AgentHardenerRunError(
+            CATEGORY_MANIFEST,
+            f"Unknown probe {', '.join(repr(name) for name in unknown)}. Choose from {', '.join(PROBE_NAMES)}.",
+        )
+    chosen: list[str] = []
+    for name in raw:
+        if name not in chosen:
+            chosen.append(name)
+    return chosen
+
+
+def _apply_attack_settings(manifest: dict[str, Any], data: dict[str, Any]) -> None:
+    """Merge the intensity knobs, the probe selection and the inline recon profile into ``garak``.
+
+    agent-hardener builds one attacker per ``garak.probes`` entry and refuses a probe whose profile
+    needs are unmet, so nothing here knows what a given probe takes. The default selection stays off
+    the block, which keeps a plain run readable by agent-hardener releases that predate ``probes``.
+    A profile with tools becomes the run's static recon: the job cannot read a recon file from the host.
+    """
+    probes = _selected_probes(data)
+    garak = dict(manifest.get("garak") or {})
+    garak.update(INTENSITY_GARAK.get(str(data.get("attack_intensity") or "standard")) or {})
+    if probes != ["agent_breaker"]:
+        garak["probes"] = probes
+    profile = data.get("recon_profile") or {}
+    if not isinstance(profile, dict):
+        raise AgentHardenerRunError(CATEGORY_MANIFEST, "recon_profile must be an object.")
+    if profile.get("tools"):
+        garak["recon"] = {"source": "static", "profile": profile}
+    if garak:
+        manifest["garak"] = garak
+
+
 def _apply_manifest_overrides(manifest: dict[str, Any], data: dict[str, Any]) -> None:
     """Re-apply the manifest's persisted war-game overrides (attacker intensity + defender selection).
 
@@ -119,9 +166,7 @@ def _apply_manifest_overrides(manifest: dict[str, Any], data: dict[str, Any]) ->
         if not isinstance(agent, dict):
             raise AgentHardenerRunError(CATEGORY_MANIFEST, "Victim manifest requires an agent object.")
         _apply_agent_port(agent, data["port"])
-    garak = INTENSITY_GARAK.get(str(data.get("attack_intensity") or "standard"))
-    if garak:
-        manifest["garak"] = garak
+    _apply_attack_settings(manifest, data)
     safety_model = _safety_model(data)
     enabled = [key for key in (data.get("defenders") or []) if key in DEFENDER_ENTRIES]
     if not enabled:
@@ -249,8 +294,9 @@ def _materialize_manifest(
     bundle, load the stored manifest, repoint the paths that only exist on this host. An agent-source
     manifest predating that (no ``agent_fileset``) re-resolves once and stores a bundle as it goes.
 
-    ``config_overrides`` (per-run port/defenders/attack_intensity from the launch dialog) is overlaid
-    onto the stored config so the run can deviate from the manifest without persisting the change.
+    ``config_overrides`` (per-run port/defenders/attack_intensity/probes/recon_profile from the launch
+    dialog) is overlaid onto the stored config so the run can deviate from the manifest without
+    persisting the change.
     """
     if sdk is None:
         raise AgentHardenerRunError(

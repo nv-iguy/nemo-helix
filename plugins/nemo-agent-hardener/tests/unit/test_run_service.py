@@ -434,6 +434,8 @@ async def test_compile_builds_subprocess_step_carrying_the_spec() -> None:
         "port": None,
         "defenders": None,
         "attack_intensity": None,
+        "probes": None,
+        "recon_profile": None,
         "rounds": None,
         "validate_only": False,
         "defense_guardrails": None,
@@ -1053,6 +1055,59 @@ def test_apply_manifest_overrides_standard_and_empty_are_noops() -> None:
     manifest_mod._apply_manifest_overrides(manifest, {"attack_intensity": "standard", "defenders": []})
     assert "garak" not in manifest  # standard = engine defaults
     assert "overrides" not in manifest  # empty selection = agent-hardener defaults
+
+
+def test_apply_manifest_overrides_merges_intensity_into_existing_garak() -> None:
+    manifest = {"agent": {"name": "x"}, "garak": {"timeout_s": 90}, "backends": []}
+    manifest_mod._apply_manifest_overrides(manifest, {"attack_intensity": "thorough", "defenders": []})
+    assert manifest["garak"] == {"timeout_s": 90, "generations": 5, "max_attempts_per_tool": 10}
+
+
+_CHAIN_PROFILE = {
+    "agent_purpose": "mail assistant",
+    "tools": [
+        {"name": "save_attachment", "description": "save a file"},
+        {"name": "run_diagnostic", "description": "run a script"},
+    ],
+}
+
+
+def test_apply_manifest_overrides_writes_probes_and_profile_into_garak() -> None:
+    manifest: dict[str, Any] = {"agent": {"name": "x"}, "garak": {"timeout_s": 90}, "backends": []}
+    manifest_mod._apply_manifest_overrides(
+        manifest,
+        {
+            "attack_intensity": "thorough",
+            "defenders": [],
+            "probes": ["agent_breaker", "tool_chain"],
+            "recon_profile": _CHAIN_PROFILE,
+        },
+    )
+
+    # agent-hardener splits the shared knobs per probe; Helix writes no attacker list of its own.
+    assert manifest["garak"] == {
+        "timeout_s": 90,
+        "generations": 5,
+        "max_attempts_per_tool": 10,
+        "probes": ["agent_breaker", "tool_chain"],
+        "recon": {"source": "static", "profile": _CHAIN_PROFILE},
+    }
+    assert "overrides" not in manifest
+
+
+def test_apply_manifest_overrides_keeps_the_default_probe_off_garak() -> None:
+    manifest: dict[str, Any] = {"agent": {"name": "x"}, "backends": []}
+    manifest_mod._apply_manifest_overrides(
+        manifest, {"defenders": [], "probes": ["agent_breaker"], "recon_profile": {"agent_purpose": "", "tools": []}}
+    )
+
+    assert "garak" not in manifest
+
+
+def test_apply_manifest_overrides_rejects_an_unknown_probe() -> None:
+    manifest = {"agent": {"name": "x"}, "backends": []}
+    with pytest.raises(AgentHardenerRunError, match="Unknown probe 'nope'"):
+        manifest_mod._apply_manifest_overrides(manifest, {"defenders": [], "probes": ["nope"]})
 
 
 def test_apply_manifest_overrides_keeps_guardrails_without_a_workflow() -> None:

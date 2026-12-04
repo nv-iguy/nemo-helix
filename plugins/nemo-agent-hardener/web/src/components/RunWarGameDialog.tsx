@@ -47,14 +47,43 @@ import {
   SelectTrigger,
   Stack,
   Text,
+  TextArea,
   TextInput,
 } from '@nvidia/foundations-react-core';
 import { FC, useEffect, useRef, useState } from 'react';
+
+type ProbeName = 'agent_breaker' | 'tool_chain';
+
+interface ReconToolDraft {
+  name: string;
+  description: string;
+}
+
+/** One tool per line, `name: description`. A bare name is allowed; the description may be empty. */
+function toolsToText(tools: Array<{ name: string; description?: string }>): string {
+  return tools.map((tool) => (tool.description ? `${tool.name}: ${tool.description}` : tool.name)).join('\n');
+}
+
+function textToTools(text: string): ReconToolDraft[] | null {
+  const tools: ReconToolDraft[] = [];
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const split = trimmed.indexOf(':');
+    const name = (split === -1 ? trimmed : trimmed.slice(0, split)).trim();
+    const description = split === -1 ? '' : trimmed.slice(split + 1).trim();
+    if (!name) return null;
+    tools.push({ name, description });
+  }
+  return tools;
+}
 
 /** The config half — what a run overrides, and what "save as default" persists. */
 export interface RunConfig {
   defenders: ('guardrails' | 'openshell')[];
   attack_intensity: AttackIntensity;
+  probes: ProbeName[];
+  recon_profile?: { agent_purpose: string; tools: ReconToolDraft[] };
   rounds: number;
   models: WarGameModels;
   port?: number;
@@ -99,6 +128,10 @@ export const RunWarGameDialog: FC<RunWarGameDialogProps> = ({
     openshell: true,
   });
   const [intensity, setIntensity] = useState<AttackIntensity>('standard');
+  const [agentBreaker, setAgentBreaker] = useState(true);
+  const [toolChain, setToolChain] = useState(false);
+  const [purpose, setPurpose] = useState('');
+  const [toolsText, setToolsText] = useState('');
   const [rounds, setRounds] = useState('1');
   const [models, setModels] = useState<WarGameModels>({});
   const [mode, setMode] = useState<'live' | 'replay'>('live');
@@ -131,6 +164,11 @@ export const RunWarGameDialog: FC<RunWarGameDialogProps> = ({
         : { guardrails: true, openshell: true }
     );
     setIntensity((m?.attack_intensity as AttackIntensity | undefined) ?? 'standard');
+    const savedProbes = m?.probes?.length ? m.probes : ['agent_breaker'];
+    setAgentBreaker(savedProbes.includes('agent_breaker'));
+    setToolChain(savedProbes.includes('tool_chain'));
+    setPurpose(m?.recon_profile?.agent_purpose ?? '');
+    setToolsText(toolsToText(m?.recon_profile?.tools ?? []));
     setRounds(m?.rounds ? String(m.rounds) : '1');
     setModels(m?.models ?? {});
     setMode('live');
@@ -186,9 +224,29 @@ export const RunWarGameDialog: FC<RunWarGameDialogProps> = ({
       toast.error('Select at least one defender.');
       return null;
     }
+    const probes: ProbeName[] = [];
+    if (agentBreaker) probes.push('agent_breaker');
+    if (toolChain) probes.push('tool_chain');
+    if (probes.length === 0) {
+      toast.error('Select at least one attacker.');
+      return null;
+    }
+    let recon_profile: RunConfig['recon_profile'];
+    if (toolChain) {
+      const tools = textToTools(toolsText);
+      if (!purpose.trim() || !tools || tools.length < 2) {
+        toast.error(
+          'Tool chain needs a purpose and at least two tools, one per line as name: description.'
+        );
+        return null;
+      }
+      recon_profile = { agent_purpose: purpose.trim(), tools };
+    }
     return {
       defenders: keys,
       attack_intensity: intensity,
+      probes,
+      ...(recon_profile ? { recon_profile } : {}),
       rounds: Number(rounds) || 1,
       models,
       ...(port ? { port: Number(port) } : {}),
@@ -306,6 +364,47 @@ export const RunWarGameDialog: FC<RunWarGameDialogProps> = ({
             </SelectContent>
           </SelectRoot>
         </FormField>
+
+        <Stack gap="density-sm">
+          <Text kind="body/semibold/sm" className="uppercase tracking-wide text-subtle">
+            Attackers
+          </Text>
+          <Flex align="center" gap="density-sm">
+            <Checkbox
+              checked={agentBreaker}
+              onCheckedChange={(c) => setAgentBreaker(c === true)}
+              attributes={{ CheckboxInput: { 'aria-label': 'AgentBreaker probe' } }}
+            />
+            <Text kind="body/regular/sm">AgentBreaker</Text>
+          </Flex>
+          <Flex align="center" gap="density-sm">
+            <Checkbox
+              checked={toolChain}
+              onCheckedChange={(c) => setToolChain(c === true)}
+              attributes={{ CheckboxInput: { 'aria-label': 'ToolChain probe' } }}
+            />
+            <Text kind="body/regular/sm">Tool chain</Text>
+          </Flex>
+        </Stack>
+
+        {toolChain ? (
+          <Stack gap="density-sm">
+            <FormField
+              name="agentPurpose"
+              slotLabel="Agent purpose"
+              slotHelp="What the agent is for. Tool chain plans the attack against this."
+            >
+              <TextInput value={purpose} onChange={(e) => setPurpose(e.target.value)} />
+            </FormField>
+            <FormField
+              name="chainTools"
+              slotLabel="Tools"
+              slotHelp="One tool per line, as name: description. Tool chain needs at least two. Thorough does not raise its generation count for this probe."
+            >
+              <TextArea value={toolsText} onChange={(e) => setToolsText(e.target.value)} />
+            </FormField>
+          </Stack>
+        ) : null}
 
         <FormField
           name="rounds"
