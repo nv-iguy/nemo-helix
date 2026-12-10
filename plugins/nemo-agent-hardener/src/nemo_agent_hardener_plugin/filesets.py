@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import uuid
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
@@ -73,26 +74,43 @@ def upload_file_to_fileset(sdk: SyncHelixClient, local_path: Path, *, workspace:
     return _upload_file_to_fileset(sdk, local_path, workspace=workspace, prefix=prefix).ref
 
 
+def upload_files_to_fileset(
+    sdk: SyncHelixClient, files: Mapping[str, Path], *, workspace: str, prefix: str = "hitlog"
+) -> str:
+    """Upload several files into one fileset, each at its relative path key, and return its read reference."""
+    return _upload_files(sdk, files, workspace=workspace, prefix=prefix).ref
+
+
 def _upload_file_to_fileset(
     sdk: SyncHelixClient, local_path: Path, *, workspace: str, prefix: str = "hitlog"
 ) -> UploadedFileset:
-    """Upload a single file and return its read reference and allocation ID.
+    """Upload a single file and return its read reference and allocation ID."""
+    return _upload_files(sdk, {local_path.name: local_path}, workspace=workspace, prefix=prefix)
 
-    Used to persist a war-game's produced garak hitlog so a later run can replay it: platform
-    persistent job storage is per-job, so the hitlog must live in a fileset to survive across runs.
+
+def _upload_files(
+    sdk: SyncHelixClient, local_files: Mapping[str, Path], *, workspace: str, prefix: str
+) -> UploadedFileset:
+    """Upload files into a new fileset at their relative paths; return its read reference and allocation ID.
+
+    Used to persist a war-game's produced garak hitlogs so a later run can replay them: platform
+    persistent job storage is per-job, so the hitlogs must live in a fileset to survive across runs.
 
     ``prefix`` names the fileset for what it holds. The ref is all a later reader sees, so a project
     bundle or a benign suite carrying a ``hitlog-`` name reads as the wrong artifact entirely.
     """
+    if not local_files:
+        raise ValueError("a fileset upload needs at least one file")
     files = client_from_platform(sdk, FilesClient)
     fileset_name = f"{prefix}-{uuid.uuid4().hex[:8]}"
     allocated = files.create_fileset(workspace=workspace, body=CreateFilesetRequest(name=fileset_name)).data()
-    files.upload_file(
-        name=fileset_name,
-        workspace=workspace,
-        path=local_path.name,
-        content=local_path.read_bytes(),
-    )
+    for relative_path, local_path in local_files.items():
+        files.upload_file(
+            name=fileset_name,
+            workspace=workspace,
+            path=relative_path,
+            content=local_path.read_bytes(),
+        )
     return UploadedFileset(ref=f"{workspace}/{fileset_name}", fileset_id=allocated.id)
 
 

@@ -634,8 +634,8 @@ def test_failure_preserves_the_precreated_agent_and_port(tmp_path: Path, monkeyp
     uploaded: list[Path] = []
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/stale",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.extend(files.values()) or f"{workspace}/stale",
     )
 
     captured: list[dict[str, Any]] = []
@@ -678,8 +678,8 @@ def test_failed_native_invocation_does_not_publish_a_stale_local_hitlog(
     uploaded: list[Path] = []
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/stale",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.extend(files.values()) or f"{workspace}/stale",
     )
     sdk, captured = _capturing_sdk()
     job = run_module.AgentHardenerRunJob()
@@ -713,8 +713,8 @@ def test_failed_native_invocation_publishes_a_hitlog_created_by_that_attempt(
     uploaded: list[Path] = []
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/current",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.extend(files.values()) or f"{workspace}/current",
     )
     sdk, captured = _capturing_sdk()
     job = run_module.AgentHardenerRunJob()
@@ -800,6 +800,24 @@ def test_replay_args_downloads_fileset_and_points_replay_at_the_file(
     assert args[1].endswith("attack.hitlog.jsonl")
 
 
+def test_replay_args_points_replay_at_the_run_when_the_fileset_holds_several_hitlogs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_download(_sdk: Any, _ref: str, dest: Path) -> Path:
+        for name in ("agent-breaker", "tool-chain"):
+            hitlog = dest / "round_1" / "garak" / f"{name}.hitlog.jsonl"
+            hitlog.parent.mkdir(parents=True, exist_ok=True)
+            hitlog.write_text("{}\n", encoding="utf-8")
+        return dest
+
+    monkeypatch.setattr(artifacts, "download_fileset", fake_download)
+
+    assert artifacts._replay_args("default/hits", sdk=object(), ctx=_ctx(tmp_path)) == [
+        "--replay",
+        str(_ctx(tmp_path).storage.persistent / "replay-hitlog"),
+    ]
+
+
 def test_replay_args_raises_when_fileset_has_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(artifacts, "download_fileset", lambda _s, _r, dest: (dest.mkdir(parents=True), dest)[1])
     with pytest.raises(AgentHardenerRunError, match="contained no file"):
@@ -861,20 +879,28 @@ def test_scoped_manifest_pins_exact_native_run_and_publishes_its_artifacts(
     assert run_dir is not None
     assert run_dir == project / ".agent-hardener" / "run-logs" / run_id
 
-    hitlog = run_dir / "round_1" / "garak" / "agent-breaker.uuid.hitlog.jsonl"
-    hitlog.parent.mkdir(parents=True)
-    hitlog.write_text("{}\n", encoding="utf-8")
+    hitlogs = {
+        relative: run_dir / relative
+        for relative in (
+            "round_1/garak/agent-breaker.hitlog.jsonl",
+            "round_1/garak/tool-chain.hitlog.jsonl",
+            "round_2/garak/agent-breaker.hitlog.jsonl",
+        )
+    }
+    for path in hitlogs.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}\n", encoding="utf-8")
     mitigations = run_dir / "mitigations.json"
     mitigations.write_text("{}\n", encoding="utf-8")
     validation = run_dir / "validation.json"
     validation.write_text("{}\n", encoding="utf-8")
     saved: dict[str, Path] = {}
-    uploaded: list[Path] = []
+    uploaded: dict[str, Path] = {}
     ctx = make_job_context(tmp_path / "job", on_save=lambda name, path: saved.update({name: path}))
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/hits",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.update(files) or f"{workspace}/hits",
     )
 
     artifacts._save_mitigations(ctx, capture)
@@ -882,7 +908,7 @@ def test_scoped_manifest_pins_exact_native_run_and_publishes_its_artifacts(
     ref = artifacts._save_hitlog_fileset(object(), "default", capture)
 
     assert saved == {"mitigations": mitigations, "validation": validation}
-    assert uploaded == [hitlog]
+    assert uploaded == hitlogs  # every probe and round, at its path in the run
     assert ref == "default/hits"
 
 
@@ -932,8 +958,8 @@ def test_parallel_captures_of_one_local_root_cannot_cross_publish(
     saved: list[Path] = []
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/hits",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.extend(files.values()) or f"{workspace}/hits",
     )
 
     artifacts._save_mitigations(
@@ -976,8 +1002,8 @@ def test_explicit_garak_report_dir_uses_an_invocation_unique_prefix(
     uploaded: list[Path] = []
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/hits",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.extend(files.values()) or f"{workspace}/hits",
     )
 
     artifacts._save_hitlog_fileset(object(), "default", first)

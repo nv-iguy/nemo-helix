@@ -213,7 +213,7 @@ Common options:
 | `--rounds <n>` | Iterate attack, defend and validate more than once. Default is 1 |
 | `--attack-intensity <light\|standard\|thorough>` | garak effort preset |
 | `--defender <guardrails\|openshell>` | Enable one defender. Repeatable. Default is the manifest's saved selection |
-| `--replay-hitlog <fileset-ref>` | Replay a recorded garak hitlog instead of attacking live, for a deterministic result |
+| `--replay-hitlog <fileset-ref>` | Replay a run's recorded garak hits (its `hitlog_fileset`: every probe and round) instead of attacking live, for a deterministic result |
 | `--env-file <path>` | Dotenv supplying the agent's secrets. Its values are merged into the agent's `.env` and win over the operator environment |
 
 These flags apply to a single launch and never edit the saved manifest, so a
