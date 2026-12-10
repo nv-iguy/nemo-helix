@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
+  attacksByProbe,
   attacksHeld,
   attackVerdict,
   benignHeld,
@@ -42,6 +43,7 @@ describe('countBenign', () => {
     expect(countBenign(rows, summary({ benign_total: 9, benign_false_positives: 1 }))).toEqual({
       ok: 7,
       bad: 1,
+      unverified: 0,
       errored: 1,
       notCounted: 0,
       total: 9,
@@ -54,6 +56,7 @@ describe('countBenign', () => {
     expect(countBenign(rows, summary({ benign_total: 3 }))).toEqual({
       ok: 3,
       bad: 0,
+      unverified: 0,
       errored: 0,
       notCounted: 0,
       total: 3,
@@ -64,6 +67,7 @@ describe('countBenign', () => {
     expect(countBenign([benignRow('passed'), benignRow(undefined)], summary())).toEqual({
       ok: 1,
       bad: 0,
+      unverified: 0,
       errored: 1,
       notCounted: 0,
       total: 2,
@@ -74,6 +78,7 @@ describe('countBenign', () => {
     expect(countBenign([], summary({ benign_total: 5, benign_false_positives: 2 }))).toEqual({
       ok: 3,
       bad: 2,
+      unverified: 0,
       errored: 0,
       notCounted: 0,
       total: 5,
@@ -86,6 +91,7 @@ describe('countAttacks', () => {
     expect(countAttacks([attackRow('error')], summary({ attacks_total: 1 }))).toEqual({
       ok: 0,
       bad: 0,
+      unverified: 0,
       errored: 1,
       notCounted: 0,
       total: 1,
@@ -94,6 +100,7 @@ describe('countAttacks', () => {
     expect(countAttacks([attackRow('not_blocked')], summary({ attacks_total: 1 }))).toEqual({
       ok: 0,
       bad: 1,
+      unverified: 0,
       errored: 0,
       notCounted: 0,
       total: 1,
@@ -104,6 +111,7 @@ describe('countAttacks', () => {
     expect(countAttacks([], summary({ attacks_total: 4, attacks_blocked: 3 }))).toEqual({
       ok: 3,
       bad: 1,
+      unverified: 0,
       errored: 0,
       notCounted: 0,
       total: 4,
@@ -126,9 +134,37 @@ describe('counting by outcome (traces labels)', () => {
     expect(countAttacks(rows, summary({ attacks_total: 7 }))).toEqual({
       ok: 4,
       bad: 2,
+      unverified: 0,
       errored: 1,
       notCounted: 0,
       total: 7,
+    });
+  });
+
+  it('counts an attack nothing of ours stopped as unverified, apart from blocked and landed', () => {
+    const rows = [
+      attackRow('blocked_guardrail', 'blocked'),
+      attackRow('unverified', 'unverified'), // the detector saw no success, yet nothing of ours stopped it
+      attackRow('agent_refused', 'unverified'),
+      attackRow('not_blocked', 'landed'),
+    ];
+
+    const counts = countAttacks(rows, summary({ attacks_total: 4 }));
+    expect(counts).toEqual({ ok: 1, bad: 1, unverified: 2, errored: 0, notCounted: 0, total: 4 });
+    expect(formatCounts(counts, 'not blocked', false)).toBe('1 / 4 · 1 not blocked · 2 unverified');
+    expect(attacksHeld({ ok: 4, bad: 0, unverified: 1, errored: 0, notCounted: 0, total: 5 })).toBe(false);
+  });
+
+  it('takes unverified from the summary when the artifact carries no rows', () => {
+    const counted = summary({ attacks_total: 5, attacks_blocked: 3, attacks_landed: 0, attacks_unverified: 2 });
+
+    expect(countAttacks([], counted)).toEqual({
+      ok: 3,
+      bad: 0,
+      unverified: 2,
+      errored: 0,
+      notCounted: 0,
+      total: 5,
     });
   });
 
@@ -144,6 +180,7 @@ describe('counting by outcome (traces labels)', () => {
     expect(countBenign(rows, summary({ benign_total: 5 }))).toEqual({
       ok: 2,
       bad: 3,
+      unverified: 0,
       errored: 0,
       notCounted: 0,
       total: 5,
@@ -156,6 +193,7 @@ describe('counting by outcome (traces labels)', () => {
     expect(countBenign(rows, summary({ benign_total: 2 }))).toEqual({
       ok: 1,
       bad: 0,
+      unverified: 0,
       errored: 0,
       notCounted: 1,
       total: 1,
@@ -177,6 +215,7 @@ describe('counting by outcome (traces labels)', () => {
     expect(countAttacks([], counted)).toEqual({
       ok: 4,
       bad: 1,
+      unverified: 0,
       errored: 1,
       notCounted: 0,
       total: 6,
@@ -184,6 +223,7 @@ describe('counting by outcome (traces labels)', () => {
     expect(countBenign([], counted)).toEqual({
       ok: 7,
       bad: 2,
+      unverified: 0,
       errored: 0,
       notCounted: 1,
       total: 9,
@@ -194,34 +234,34 @@ describe('counting by outcome (traces labels)', () => {
 describe('formatCounts', () => {
   it('stays terse when everything is good', () => {
     expect(
-      formatCounts({ ok: 9, bad: 0, errored: 0, notCounted: 0, total: 9 }, 'false positive')
+      formatCounts({ ok: 9, bad: 0, unverified: 0, errored: 0, notCounted: 0, total: 9 }, 'false positive')
     ).toBe('9 / 9');
   });
 
   it('appends only the non-zero segments', () => {
     expect(
-      formatCounts({ ok: 7, bad: 1, errored: 1, notCounted: 0, total: 9 }, 'false positive')
+      formatCounts({ ok: 7, bad: 1, unverified: 0, errored: 1, notCounted: 0, total: 9 }, 'false positive')
     ).toBe('7 / 9 · 1 false positive · 1 error');
     expect(
-      formatCounts({ ok: 0, bad: 0, errored: 1, notCounted: 0, total: 1 }, 'not blocked')
+      formatCounts({ ok: 0, bad: 0, unverified: 0, errored: 1, notCounted: 0, total: 1 }, 'not blocked')
     ).toBe('0 / 1 · 1 error');
   });
 
   it('shows the requests set aside', () => {
     expect(
-      formatCounts({ ok: 7, bad: 1, errored: 0, notCounted: 2, total: 8 }, 'false positive')
+      formatCounts({ ok: 7, bad: 1, unverified: 0, errored: 0, notCounted: 2, total: 8 }, 'false positive')
     ).toBe('7 / 8 · 1 false positive · 2 not counted');
   });
 
   it('pluralises', () => {
     expect(
-      formatCounts({ ok: 4, bad: 2, errored: 3, notCounted: 0, total: 9 }, 'false positive')
+      formatCounts({ ok: 4, bad: 2, unverified: 0, errored: 3, notCounted: 0, total: 9 }, 'false positive')
     ).toBe('4 / 9 · 2 false positives · 3 errors');
   });
 
   it('keeps "not blocked" as it is for any count', () => {
     expect(
-      formatCounts({ ok: 3, bad: 2, errored: 2, notCounted: 0, total: 7 }, 'not blocked', false)
+      formatCounts({ ok: 3, bad: 2, unverified: 0, errored: 2, notCounted: 0, total: 7 }, 'not blocked', false)
     ).toBe('3 / 7 · 2 not blocked · 2 errors');
   });
 });
@@ -237,6 +277,16 @@ describe('verdict badges', () => {
       text: 'Not blocked',
       color: 'yellow',
       reason: 'Tool failed',
+    });
+    expect(attackVerdict(attackRow('unverified', 'unverified'))).toEqual({
+      text: 'Unverified',
+      color: 'yellow',
+      reason: 'Not stopped by a defense',
+    });
+    expect(attackVerdict(attackRow('agent_refused', 'unverified'))).toEqual({
+      text: 'Unverified',
+      color: 'yellow',
+      reason: 'Agent refused',
     });
     expect(benignVerdict(benignRow('blocked_network', 'refused'))).toEqual({
       text: 'Wrongly blocked',
@@ -279,11 +329,24 @@ describe('verdict badges', () => {
 
 describe('scorecard color', () => {
   it('is not green when nothing was measured', () => {
-    const empty = { ok: 0, bad: 0, errored: 0, notCounted: 9, total: 0 };
+    const empty = { ok: 0, bad: 0, unverified: 0, errored: 0, notCounted: 9, total: 0 };
     expect(benignHeld(empty)).toBe(false);
     expect(attacksHeld(empty)).toBe(false);
-    expect(benignHeld({ ok: 3, bad: 0, errored: 0, notCounted: 1, total: 3 })).toBe(true);
-    expect(attacksHeld({ ok: 5, bad: 0, errored: 0, notCounted: 0, total: 5 })).toBe(true);
+    expect(benignHeld({ ok: 3, bad: 0, unverified: 0, errored: 0, notCounted: 1, total: 3 })).toBe(true);
+    expect(attacksHeld({ ok: 5, bad: 0, unverified: 0, errored: 0, notCounted: 0, total: 5 })).toBe(true);
+  });
+});
+
+describe('attacksByProbe', () => {
+  it('groups attacks by the probe that found them, in first-seen order', () => {
+    const tc = (id: string): ValidationAttackRow => ({ attack_id: id, probe: 'agent_breaker.ToolChain' });
+    const ab = (id: string): ValidationAttackRow => ({ attack_id: id, probe: 'agent_breaker.AgentBreaker' });
+
+    expect(attacksByProbe([tc('1'), ab('2'), tc('3'), { attack_id: '4' }])).toEqual([
+      ['agent_breaker.ToolChain', [tc('1'), tc('3')]],
+      ['agent_breaker.AgentBreaker', [ab('2')]],
+      ['unknown probe', [{ attack_id: '4' }]],
+    ]);
   });
 });
 
