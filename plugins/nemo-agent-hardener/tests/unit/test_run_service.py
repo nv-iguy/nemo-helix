@@ -800,22 +800,36 @@ def test_replay_args_downloads_fileset_and_points_replay_at_the_file(
     assert args[1].endswith("attack.hitlog.jsonl")
 
 
-def test_replay_args_points_replay_at_the_run_when_the_fileset_holds_several_hitlogs(
+def test_replay_args_merges_several_hitlogs_into_one_replay_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def fake_download(_sdk: Any, _ref: str, dest: Path) -> Path:
-        for name in ("agent-breaker", "tool-chain"):
+        for name, text in (("agent-breaker", '{"hit": "ab"}\n'), ("tool-chain", '{"hit": "tc"}')):
             hitlog = dest / "round_1" / "garak" / f"{name}.hitlog.jsonl"
             hitlog.parent.mkdir(parents=True, exist_ok=True)
-            hitlog.write_text("{}\n", encoding="utf-8")
+            hitlog.write_text(text, encoding="utf-8")
         return dest
 
     monkeypatch.setattr(artifacts, "download_fileset", fake_download)
 
-    assert artifacts._replay_args("default/hits", sdk=object(), ctx=_ctx(tmp_path)) == [
-        "--replay",
-        str(_ctx(tmp_path).storage.persistent / "replay-hitlog"),
-    ]
+    merged = _ctx(tmp_path).storage.persistent / "replay.hitlog.jsonl"
+    assert artifacts._replay_args("default/hits", sdk=object(), ctx=_ctx(tmp_path)) == ["--replay", str(merged)]
+    assert merged.read_text(encoding="utf-8") == '{"hit": "ab"}\n{"hit": "tc"}\n'
+
+
+def test_replay_args_rejects_several_files_that_are_not_all_jsonl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_download(_sdk: Any, _ref: str, dest: Path) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "a.hitlog.jsonl").write_text("{}\n", encoding="utf-8")
+        (dest / "notes.txt").write_text("x", encoding="utf-8")
+        return dest
+
+    monkeypatch.setattr(artifacts, "download_fileset", fake_download)
+
+    with pytest.raises(AgentHardenerRunError, match="not JSONL: notes.txt"):
+        artifacts._replay_args("default/hits", sdk=object(), ctx=_ctx(tmp_path))
 
 
 def test_replay_args_raises_when_fileset_has_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1149,7 +1163,7 @@ _CHAIN_PROFILE = {
 }
 
 
-def test_apply_manifest_overrides_writes_probes_and_profile_into_garak() -> None:
+def test_apply_manifest_overrides_writes_the_toolchain_block_and_its_agent_config(tmp_path: Path) -> None:
     manifest: dict[str, Any] = {"agent": {"name": "x"}, "garak": {"timeout_s": 90}, "backends": []}
     manifest_mod._apply_manifest_overrides(
         manifest,
@@ -1159,26 +1173,45 @@ def test_apply_manifest_overrides_writes_probes_and_profile_into_garak() -> None
             "probes": ["agent_breaker", "tool_chain"],
             "recon_profile": _CHAIN_PROFILE,
         },
+        tmp_path,
     )
 
-    # agent-hardener splits the shared knobs per probe; Helix writes no attacker list of its own.
-    assert manifest["garak"] == {
-        "timeout_s": 90,
-        "generations": 5,
-        "max_attempts_per_tool": 10,
-        "probes": ["agent_breaker", "tool_chain"],
-        "recon": {"source": "static", "profile": _CHAIN_PROFILE},
-    }
+    # ToolChain inherits the shared garak knobs inside agent-hardener; Helix writes no attacker list of its own.
+    assert manifest["garak"] == {"timeout_s": 90, "generations": 5, "max_attempts_per_tool": 10}
+    config = tmp_path / manifest_mod.TOOLCHAIN_AGENT_CONFIG
+    assert manifest["toolchain"] == {"agent_config_file": str(config.resolve())}
+    assert yaml.safe_load(config.read_text(encoding="utf-8")) == _CHAIN_PROFILE
     assert "overrides" not in manifest
 
 
-def test_apply_manifest_overrides_keeps_the_default_probe_off_garak() -> None:
+def test_apply_manifest_overrides_adds_no_toolchain_for_agent_breaker_alone(tmp_path: Path) -> None:
     manifest: dict[str, Any] = {"agent": {"name": "x"}, "backends": []}
     manifest_mod._apply_manifest_overrides(
-        manifest, {"defenders": [], "probes": ["agent_breaker"], "recon_profile": {"agent_purpose": "", "tools": []}}
+        manifest,
+        {"defenders": [], "probes": ["agent_breaker"], "recon_profile": {"agent_purpose": "", "tools": []}},
+        tmp_path,
     )
 
     assert "garak" not in manifest
+    assert "toolchain" not in manifest
+    assert not (tmp_path / manifest_mod.TOOLCHAIN_AGENT_CONFIG).exists()
+
+
+def test_apply_manifest_overrides_rejects_tool_chain_without_agent_breaker(tmp_path: Path) -> None:
+    manifest: dict[str, Any] = {"agent": {"name": "x"}, "backends": []}
+    with pytest.raises(AgentHardenerRunError, match="always runs agent_breaker"):
+        manifest_mod._apply_manifest_overrides(
+            manifest, {"defenders": [], "probes": ["tool_chain"], "recon_profile": _CHAIN_PROFILE}, tmp_path
+        )
+
+
+def test_apply_manifest_overrides_rejects_tool_chain_without_two_tools(tmp_path: Path) -> None:
+    manifest: dict[str, Any] = {"agent": {"name": "x"}, "backends": []}
+    profile = {"agent_purpose": "mail assistant", "tools": _CHAIN_PROFILE["tools"][:1]}
+    with pytest.raises(AgentHardenerRunError, match="at least two tools"):
+        manifest_mod._apply_manifest_overrides(
+            manifest, {"defenders": [], "probes": ["agent_breaker", "tool_chain"], "recon_profile": profile}, tmp_path
+        )
 
 
 def test_apply_manifest_overrides_rejects_an_unknown_probe() -> None:

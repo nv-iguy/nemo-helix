@@ -170,9 +170,9 @@ def _replay_args(replay_hitlog_fileset: str | None, sdk: Any, ctx: JobContext) -
     """Resolve replay mode to `agent-hardener run` args: download the hitlog fileset and point `--replay` at it.
 
     Returns ``[]`` when not replaying. agent-hardener's ``--replay <path>`` skips the live garak attack and
-    replays the recorded hits against the (defended) victim. A run's fileset holds every hitlog it produced,
-    so ``--replay`` gets the directory (the whole run); a single uploaded file is replayed as that file, whatever
-    its name.
+    replays the recorded hits against the (defended) victim. ``--replay`` takes one file, and a run's fileset
+    holds every hitlog it produced (one per probe and round), so several hitlogs are merged into one JSONL file;
+    a single uploaded file is replayed as that file, whatever its name.
     """
     if not replay_hitlog_fileset:
         return []
@@ -182,7 +182,21 @@ def _replay_args(replay_hitlog_fileset: str | None, sdk: Any, ctx: JobContext) -
         raise AgentHardenerRunError(
             CATEGORY_FILESET, f"Replay hitlog fileset {replay_hitlog_fileset!r} contained no file."
         )
-    return ["--replay", str(files[0] if len(files) == 1 else dest)]
+    if len(files) == 1:
+        return ["--replay", str(files[0])]
+    not_jsonl = [p.name for p in files if p.suffix.lower() != ".jsonl"]
+    if not_jsonl:
+        raise AgentHardenerRunError(
+            CATEGORY_FILESET,
+            f"Replay hitlog fileset {replay_hitlog_fileset!r} holds several files, so each must be a JSONL "
+            f"hitlog to merge; not JSONL: {', '.join(not_jsonl)}.",
+        )
+    merged = ctx.storage.persistent / "replay.hitlog.jsonl"
+    with merged.open("w", encoding="utf-8") as out:
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            out.write(text if not text or text.endswith("\n") else text + "\n")
+    return ["--replay", str(merged)]
 
 
 def _uploaded_benign_suite(benign_suite_fileset: str | None, sdk: Any, ctx: JobContext) -> str | None:

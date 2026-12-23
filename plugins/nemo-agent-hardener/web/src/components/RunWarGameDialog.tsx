@@ -233,8 +233,8 @@ export const RunWarGameDialog: FC<RunWarGameDialogProps> = ({
     const probes: ProbeName[] = [];
     if (agentBreaker) probes.push('agent_breaker');
     if (toolChain) probes.push('tool_chain');
-    if (probes.length === 0) {
-      toast.error('Select at least one attacker.');
+    if (!agentBreaker) {
+      toast.error('Agent Breaker always runs; Tool chain is added alongside it.');
       return null;
     }
     let recon_profile: RunConfig['recon_profile'];

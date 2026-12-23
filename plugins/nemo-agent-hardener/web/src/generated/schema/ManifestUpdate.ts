@@ -39,7 +39,7 @@ export interface ManifestUpdate {
    * @minItems 1
    */
   probes?: Array<'agent_breaker' | 'tool_chain'>;
-  /** Replace the inline tool profile ToolChain copies into garak.recon.profile. */
+  /** Replace the inline tool profile written to ToolChain's agent_config_file. */
   recon_profile?: {
     agent_purpose?: string;
     tools?: Array<{ name: string; description?: string }>;

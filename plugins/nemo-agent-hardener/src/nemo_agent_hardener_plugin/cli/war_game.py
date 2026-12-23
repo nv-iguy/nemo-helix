@@ -69,7 +69,7 @@ def register(app: typer.Typer) -> None:
             None,
             "--probe",
             help="Garak probe for this run, repeatable (agent_breaker, tool_chain). Requires --manifest-id. "
-            "tool_chain also needs --recon-profile.",
+            "agent_breaker always runs; tool_chain also needs --recon-profile.",
         ),
         recon_profile: str | None = typer.Option(
             None,

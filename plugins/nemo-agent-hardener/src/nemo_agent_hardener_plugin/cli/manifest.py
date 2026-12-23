@@ -68,13 +68,13 @@ def build_app() -> typer.Typer:
             None,
             "--probe",
             help="Default garak probe, repeatable (agent_breaker, tool_chain). Replaces the stored selection. "
-            "tool_chain also needs --recon-profile.",
+            "agent_breaker always runs; tool_chain also needs --recon-profile.",
         ),
         recon_profile: str | None = typer.Option(
             None,
             "--recon-profile",
             help="JSON object, or a path to one, with agent_purpose and tools[{name, description}]. "
-            "Required once tool_chain is selected. The job copies it into garak.recon.profile.",
+            "Required once tool_chain is selected. The job writes it into toolchain.agent_config_file.",
         ),
         port: int | None = typer.Option(None, "--port", help="Default victim port."),
         egress: list[str] = typer.Option(

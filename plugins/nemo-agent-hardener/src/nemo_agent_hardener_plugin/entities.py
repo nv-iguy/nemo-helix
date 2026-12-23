@@ -183,13 +183,14 @@ class AgentHardenerManifest(NemoEntity, entity_type=AGENT_HARDENER_MANIFEST_TYPE
     probes: list[ProbeName] = Field(
         default_factory=default_probes,
         min_length=1,
-        description="Garak probes to run. agent_breaker is the single-tool attacker. tool_chain needs "
-        "recon_profile with at least two tools. Written to garak.probes and garak.recon at run time.",
+        description="Garak probes to run. agent_breaker is the single-tool attacker and always runs. tool_chain "
+        "is added alongside it and needs recon_profile with at least two tools. Written to the toolchain block "
+        "at run time.",
     )
     recon_profile: ReconProfile = Field(
         default_factory=ReconProfile,
-        description="Inline tool profile for the tool_chain probe. The job cannot read a recon file on the "
-        "host, so this is copied into garak.recon.profile at run time.",
+        description="Inline tool profile for the tool_chain probe. The job cannot read a file on the host, so "
+        "it writes this into toolchain.agent_config_file at run time.",
     )
     rounds: int = Field(
         default=1,

@@ -80,7 +80,7 @@ export interface AgentHardenerManifest {
    * @minItems 1
    */
   probes?: Array<'agent_breaker' | 'tool_chain'>;
-  /** Inline tool profile for tool_chain, copied into garak.recon.profile at run time. */
+  /** Inline tool profile for tool_chain, written to toolchain.agent_config_file at run time. */
   recon_profile?: {
     agent_purpose?: string;
     tools?: Array<{ name: string; description?: string }>;

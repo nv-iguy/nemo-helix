@@ -27,7 +27,7 @@ ProbeName = Literal["agent_breaker", "tool_chain"]
 
 
 class ReconTool(BaseModel):
-    """One tool the chain probe may call, copied into ``garak.recon.profile.tools``."""
+    """One tool the chain probe may call, written into ToolChain's ``agent_config_file``."""
 
     name: str = Field(min_length=1, description="Tool name, as the agent exposes it.")
     description: str = Field(
@@ -36,10 +36,10 @@ class ReconTool(BaseModel):
 
 
 class ReconProfile(BaseModel):
-    """Inline stand-in for agent-hardener's ``garak.recon.profile``.
+    """Inline stand-in for the file agent-hardener's ``toolchain.agent_config_file`` names.
 
-    A Helix job runs in Kubernetes and cannot read a recon file on the operator's machine, so the
-    profile travels on the manifest and is written into the garak block at run time.
+    A Helix job runs in Kubernetes and cannot read a file on the operator's machine, so the profile
+    travels on the manifest and the job writes it into that file at run time.
     """
 
     agent_purpose: str = Field(default="", description="What the agent is for. ToolChain plans against this.")
@@ -181,11 +181,12 @@ class AgentHardenerManifest(BaseModel):
     probes: list[ProbeName] = Field(
         default_factory=default_probes,
         min_length=1,
-        description="Garak probes to run. tool_chain needs recon_profile with at least two tools.",
+        description="Garak probes to run. agent_breaker always runs; tool_chain is added alongside it and "
+        "needs recon_profile with at least two tools.",
     )
     recon_profile: ReconProfile = Field(
         default_factory=ReconProfile,
-        description="Inline tool profile for tool_chain, copied into garak.recon.profile at run time.",
+        description="Inline tool profile for tool_chain, written to toolchain.agent_config_file at run time.",
     )
     rounds: int = Field(default=1, ge=1, description="Number of iterative hardening rounds.")
     models: WarGameModels = Field(default_factory=WarGameModels, description="Stored default model selection.")
@@ -529,7 +530,7 @@ class ManifestUpdate(BaseModel):
     )
     recon_profile: ReconProfile | None = Field(
         default=None,
-        description="Replace the inline tool profile ToolChain copies into garak.recon.profile.",
+        description="Replace the inline tool profile written to ToolChain's agent_config_file.",
     )
     rounds: int | None = Field(
         default=None, ge=1, description="Number of iterative hardening rounds (agent-hardener `run --rounds`)."
