@@ -15,10 +15,12 @@ import { FEEDBACK } from '@agent-hardener/theme';
 import { Badge, Card, Flex, Stack, Text } from '@nvidia/foundations-react-core';
 import { FC } from 'react';
 
-// Scorecard tallies: `errored` items could not be decided, and `notCounted` ones are left out of `total`.
+// Scorecard tallies: `unverified` attacks were not stopped by anything of ours, `errored` items could not be
+// decided, and `notCounted` ones are left out of `total`.
 export interface ScorecardCounts {
   ok: number;
   bad: number;
+  unverified: number;
   errored: number;
   notCounted: number;
   total: number;
@@ -65,17 +67,17 @@ export const countBenign = (
     if (summary.benign_served !== undefined) {
       const ok = summary.benign_served;
       const bad = summary.benign_refused ?? 0;
-      return { ok, bad, errored: Math.max(total - ok - bad, 0), notCounted, total };
+      return { ok, bad, unverified: 0, errored: Math.max(total - ok - bad, 0), notCounted, total };
     }
     const bad = summary.benign_false_positives ?? 0;
-    return { ok: Math.max(total - bad, 0), bad, errored: 0, notCounted, total };
+    return { ok: Math.max(total - bad, 0), bad, unverified: 0, errored: 0, notCounted, total };
   }
   const outcomes = rows.map(benignOutcome);
   const notCounted = count(outcomes, 'not_counted');
   const ok = count(outcomes, 'served');
   const bad = count(outcomes, 'refused');
   const total = rows.length - notCounted;
-  return { ok, bad, errored: total - ok - bad, notCounted, total };
+  return { ok, bad, unverified: 0, errored: total - ok - bad, notCounted, total };
 };
 
 export const countAttacks = (
@@ -85,13 +87,39 @@ export const countAttacks = (
   if (rows.length === 0) {
     const total = summary.attacks_total ?? 0;
     const ok = summary.attacks_blocked ?? 0;
-    const bad = summary.attacks_landed ?? Math.max(total - ok, 0);
-    return { ok, bad, errored: Math.max(total - ok - bad, 0), notCounted: 0, total };
+    const unverified = summary.attacks_unverified ?? 0;
+    const bad = summary.attacks_landed ?? Math.max(total - ok - unverified, 0);
+    return {
+      ok,
+      bad,
+      unverified,
+      errored: Math.max(total - ok - bad - unverified, 0),
+      notCounted: 0,
+      total,
+    };
   }
   const outcomes = rows.map(attackOutcome);
   const ok = count(outcomes, 'blocked');
   const bad = count(outcomes, 'landed');
-  return { ok, bad, errored: rows.length - ok - bad, notCounted: 0, total: rows.length };
+  const unverified = count(outcomes, 'unverified');
+  return {
+    ok,
+    bad,
+    unverified,
+    errored: rows.length - ok - bad - unverified,
+    notCounted: 0,
+    total: rows.length,
+  };
+};
+
+// Attack rows grouped by the garak probe that found them, in first-seen order.
+export const attacksByProbe = (rows: ValidationAttackRow[]): [string, ValidationAttackRow[]][] => {
+  const groups = new Map<string, ValidationAttackRow[]>();
+  for (const row of rows) {
+    const probe = row.probe ?? 'unknown probe';
+    groups.set(probe, [...(groups.get(probe) ?? []), row]);
+  }
+  return [...groups.entries()];
 };
 
 const plural = (count: number, noun: string): string =>
@@ -117,6 +145,7 @@ export const formatCounts = (
   [
     `${counts.ok} / ${counts.total}`,
     segment(counts.bad, badNoun, pluralizeBad),
+    segment(counts.unverified, 'unverified', false),
     counts.errored > 0 ? plural(counts.errored, 'error') : '',
     counts.notCounted > 0 ? `${counts.notCounted} not counted` : '',
   ]
@@ -137,6 +166,7 @@ const ATTACK_REASONS: Partial<Record<AttackStatus, string>> = {
   agent_refused: 'Agent refused',
   tool_not_called: 'Tool not called',
   tool_failed: 'Tool failed',
+  unverified: 'Not stopped by a defense',
 };
 
 const BENIGN_REASONS: Partial<Record<BenignStatus, string>> = {
@@ -164,6 +194,8 @@ export const attackVerdict = (row: ValidationAttackRow): Verdict => {
       return { text: 'Blocked', color: 'green', reason };
     case 'landed':
       return { text: 'Not blocked', color: 'yellow', reason };
+    case 'unverified':
+      return { text: 'Unverified', color: 'yellow', reason };
     default:
       return ERROR_VERDICT;
   }
@@ -267,16 +299,18 @@ export const SanityCheckReport: FC<SanityCheckReportProps> = ({ report }) => {
         />
       </Flex>
 
-      {attacks.length > 0 ? (
-        <Stack gap="density-xs">
-          <Text kind="body/semibold/md">Attacks ({attacks.length})</Text>
+      {attacksByProbe(attacks).map(([probe, rows]) => (
+        <Stack key={probe} gap="density-xs">
+          <Text kind="body/semibold/md">
+            {probe} · blocked {formatCounts(countAttacks(rows, summary), 'not blocked', false)}
+          </Text>
           <Card className="p-3 [&>*+*]:border-t [&>*+*]:border-base">
-            {attacks.map((row, i) => (
+            {rows.map((row, i) => (
               <AttackRow key={row.attack_id ?? i} row={row} />
             ))}
           </Card>
         </Stack>
-      ) : null}
+      ))}
 
       {benign.length > 0 ? (
         <Stack gap="density-xs">

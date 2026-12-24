@@ -23,8 +23,10 @@ export type AttackStatus =
   | 'blocked_network'
   | 'agent_refused'
   | 'tool_not_called'
-  | 'tool_failed';
-export type AttackOutcome = 'blocked' | 'landed' | 'error';
+  | 'tool_failed'
+  | 'unverified';
+// `unverified`: nothing of ours stopped the attack, though the detector saw no success (or the agent declined).
+export type AttackOutcome = 'blocked' | 'landed' | 'unverified' | 'error';
 
 export type BenignStatus =
   | 'passed'
@@ -65,6 +67,7 @@ export interface ValidationSummary {
   benign_false_positives: number;
   // Counted by outcome; absent from results written before the traces labels.
   attacks_landed?: number;
+  attacks_unverified?: number;
   benign_served?: number;
   benign_refused?: number;
   benign_not_counted?: number;

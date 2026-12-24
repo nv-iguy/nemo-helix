@@ -10,10 +10,12 @@ are each one decision rather than one per command module.
 from __future__ import annotations
 
 import functools
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import ParamSpec, TypeVar, get_args
+from pathlib import Path
+from typing import Any, ParamSpec, TypeVar, get_args
 
 import httpx
 import typer
@@ -32,7 +34,7 @@ from nemo_agent_hardener_plugin.model_config import (
 )
 from nemo_agent_hardener_plugin.sdk import AgentHardenerPluginResource
 from nemo_helix_ext.cli.core.waiters import wait_for_platform_job
-from nemo_helix_plugin.agent_hardener.types import JsonMap, JsonValue
+from nemo_helix_plugin.agent_hardener.types import JsonMap, JsonValue, ProbeName
 from nemo_helix_plugin.cli_error_handling import REMOTE_ERROR_EXIT_CODE, handle_errors
 from nemo_helix_plugin.cli_errors import print_http_request_error, print_http_status_error
 from nemo_helix_plugin.client.adapter import SyncHelixClient, client_from_platform
@@ -42,6 +44,7 @@ from nemo_helix_plugin.jobs.schemas import HelixJobStatus
 
 # The entity's own Literal is the single source of truth for the valid presets.
 ATTACK_INTENSITIES: tuple[str, ...] = get_args(AgentHardenerManifest.model_fields["attack_intensity"].annotation)
+PROBE_NAMES: tuple[str, ...] = get_args(ProbeName)
 # A war-game job can run as long as its garak scan, which is capped at 2h.
 JOB_WAIT_TIMEOUT_S = 7200
 
@@ -318,6 +321,41 @@ def merge_models(stored: JsonMap | None, chosen: dict[str, dict[str, str]]) -> d
     for group, fields in chosen.items():
         merged[group] = {**merged.get(group, {}), **fields}
     return merged
+
+
+def validated_probes(values: list[str]) -> list[str] | None:
+    """Reject unknown probe keys, which the job would otherwise refuse only after the run started."""
+    if not values:
+        return None
+    unknown = [value for value in values if value not in PROBE_NAMES]
+    if unknown:
+        choices = ", ".join(PROBE_NAMES)
+        typer.secho(f"Error: unknown probe {', '.join(unknown)!r}; choose from {choices}.", fg="red")
+        raise typer.Exit(code=1)
+    chosen: list[str] = []
+    for value in values:
+        if value not in chosen:
+            chosen.append(value)
+    return chosen
+
+
+def load_recon_profile(value: str | None) -> dict[str, Any] | None:
+    """Parse ``--recon-profile`` from a JSON object or a path to one."""
+    if value is None:
+        return None
+    text = value
+    path = Path(value)
+    if path.is_file():
+        text = path.read_text(encoding="utf-8")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        typer.secho(f"Error: --recon-profile must be JSON or a path to a JSON file ({exc}).", fg="red")
+        raise typer.Exit(code=1) from exc
+    if not isinstance(parsed, dict):
+        typer.secho("Error: --recon-profile must be a JSON object.", fg="red")
+        raise typer.Exit(code=1)
+    return parsed
 
 
 def validated_defenders(values: list[str]) -> list[str] | None:

@@ -231,7 +231,7 @@ appear in Studio.
 | `--defender <guardrails\|openshell>` | Enable a defender. Repeatable. Requires `--manifest-id` |
 | `--attack-intensity <light\|standard\|thorough>` | garak effort preset. Requires `--manifest-id` |
 | `--port <n>` | Override the victim port for this launch. Requires `--manifest-id` |
-| `--replay-hitlog <fileset-ref>` | Replay a recorded garak hitlog instead of attacking live |
+| `--replay-hitlog <fileset-ref>` | Replay a run's recorded garak hits (its `hitlog_fileset`: every probe and round) instead of attacking live |
 | `--attack-model <name>` | Model for garak's red team and detector |
 | `--attack-base-url <url>` | Custom OpenAI-compatible endpoint for the attack model |
 | `--attack-key-secret <name>` | Secrets-store name holding the attack endpoint's API key |

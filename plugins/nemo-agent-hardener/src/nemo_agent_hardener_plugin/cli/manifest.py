@@ -17,12 +17,14 @@ from nemo_agent_hardener_plugin.cli._shared import (
     api_errors,
     command_context,
     json_mapping,
+    load_recon_profile,
     merge_models,
     models_from_flags,
     parse_env_pairs,
     preflight_models,
     validated_defenders,
     validated_intensity,
+    validated_probes,
 )
 from nemo_agent_hardener_plugin.jobs.manifest import DEFENDER_ENTRIES
 from nemo_helix_plugin.agent_hardener.types import JsonMap
@@ -61,6 +63,18 @@ def build_app() -> typer.Typer:
             None,
             "--attack-intensity",
             help=f"Default attacker effort preset: {', '.join(ATTACK_INTENSITIES)}.",
+        ),
+        probe: list[str] = typer.Option(
+            None,
+            "--probe",
+            help="Default garak probe, repeatable (agent_breaker, tool_chain). Replaces the stored selection. "
+            "agent_breaker always runs; tool_chain also needs --recon-profile.",
+        ),
+        recon_profile: str | None = typer.Option(
+            None,
+            "--recon-profile",
+            help="JSON object, or a path to one, with agent_purpose and tools[{name, description}]. "
+            "Required once tool_chain is selected. The job writes it into toolchain.agent_config_file.",
         ),
         port: int | None = typer.Option(None, "--port", help="Default victim port."),
         egress: list[str] = typer.Option(
@@ -123,6 +137,11 @@ def build_app() -> typer.Typer:
             body["defenders"] = validated_defenders(list(defender))
         if attack_intensity is not None:
             body["attack_intensity"] = validated_intensity(attack_intensity)
+        if probe:
+            body["probes"] = validated_probes(list(probe))
+        parsed_profile = load_recon_profile(recon_profile)
+        if parsed_profile is not None:
+            body["recon_profile"] = parsed_profile
         if port is not None:
             body["port"] = port
         if egress:

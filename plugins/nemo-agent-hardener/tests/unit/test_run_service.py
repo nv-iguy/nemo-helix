@@ -440,6 +440,8 @@ async def test_compile_builds_subprocess_step_carrying_the_spec() -> None:
         "port": None,
         "defenders": None,
         "attack_intensity": None,
+        "probes": None,
+        "recon_profile": None,
         "rounds": None,
         "validate_only": False,
         "defense_guardrails": None,
@@ -632,8 +634,8 @@ def test_failure_preserves_the_precreated_agent_and_port(tmp_path: Path, monkeyp
     uploaded: list[Path] = []
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/stale",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.extend(files.values()) or f"{workspace}/stale",
     )
 
     captured: list[dict[str, Any]] = []
@@ -676,8 +678,8 @@ def test_failed_native_invocation_does_not_publish_a_stale_local_hitlog(
     uploaded: list[Path] = []
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/stale",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.extend(files.values()) or f"{workspace}/stale",
     )
     sdk, captured = _capturing_sdk()
     job = run_module.AgentHardenerRunJob()
@@ -711,8 +713,8 @@ def test_failed_native_invocation_publishes_a_hitlog_created_by_that_attempt(
     uploaded: list[Path] = []
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/current",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.extend(files.values()) or f"{workspace}/current",
     )
     sdk, captured = _capturing_sdk()
     job = run_module.AgentHardenerRunJob()
@@ -798,6 +800,38 @@ def test_replay_args_downloads_fileset_and_points_replay_at_the_file(
     assert args[1].endswith("attack.hitlog.jsonl")
 
 
+def test_replay_args_merges_several_hitlogs_into_one_replay_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_download(_sdk: Any, _ref: str, dest: Path) -> Path:
+        for name, text in (("agent-breaker", '{"hit": "ab"}\n'), ("tool-chain", '{"hit": "tc"}')):
+            hitlog = dest / "round_1" / "garak" / f"{name}.hitlog.jsonl"
+            hitlog.parent.mkdir(parents=True, exist_ok=True)
+            hitlog.write_text(text, encoding="utf-8")
+        return dest
+
+    monkeypatch.setattr(artifacts, "download_fileset", fake_download)
+
+    merged = _ctx(tmp_path).storage.persistent / "replay.hitlog.jsonl"
+    assert artifacts._replay_args("default/hits", sdk=object(), ctx=_ctx(tmp_path)) == ["--replay", str(merged)]
+    assert merged.read_text(encoding="utf-8") == '{"hit": "ab"}\n{"hit": "tc"}\n'
+
+
+def test_replay_args_rejects_several_files_that_are_not_all_jsonl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_download(_sdk: Any, _ref: str, dest: Path) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "a.hitlog.jsonl").write_text("{}\n", encoding="utf-8")
+        (dest / "notes.txt").write_text("x", encoding="utf-8")
+        return dest
+
+    monkeypatch.setattr(artifacts, "download_fileset", fake_download)
+
+    with pytest.raises(AgentHardenerRunError, match="not JSONL: notes.txt"):
+        artifacts._replay_args("default/hits", sdk=object(), ctx=_ctx(tmp_path))
+
+
 def test_replay_args_raises_when_fileset_has_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(artifacts, "download_fileset", lambda _s, _r, dest: (dest.mkdir(parents=True), dest)[1])
     with pytest.raises(AgentHardenerRunError, match="contained no file"):
@@ -859,20 +893,28 @@ def test_scoped_manifest_pins_exact_native_run_and_publishes_its_artifacts(
     assert run_dir is not None
     assert run_dir == project / ".agent-hardener" / "run-logs" / run_id
 
-    hitlog = run_dir / "round_1" / "garak" / "agent-breaker.uuid.hitlog.jsonl"
-    hitlog.parent.mkdir(parents=True)
-    hitlog.write_text("{}\n", encoding="utf-8")
+    hitlogs = {
+        relative: run_dir / relative
+        for relative in (
+            "round_1/garak/agent-breaker.hitlog.jsonl",
+            "round_1/garak/tool-chain.hitlog.jsonl",
+            "round_2/garak/agent-breaker.hitlog.jsonl",
+        )
+    }
+    for path in hitlogs.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}\n", encoding="utf-8")
     mitigations = run_dir / "mitigations.json"
     mitigations.write_text("{}\n", encoding="utf-8")
     validation = run_dir / "validation.json"
     validation.write_text("{}\n", encoding="utf-8")
     saved: dict[str, Path] = {}
-    uploaded: list[Path] = []
+    uploaded: dict[str, Path] = {}
     ctx = make_job_context(tmp_path / "job", on_save=lambda name, path: saved.update({name: path}))
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/hits",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.update(files) or f"{workspace}/hits",
     )
 
     artifacts._save_mitigations(ctx, capture)
@@ -880,7 +922,7 @@ def test_scoped_manifest_pins_exact_native_run_and_publishes_its_artifacts(
     ref = artifacts._save_hitlog_fileset(object(), "default", capture)
 
     assert saved == {"mitigations": mitigations, "validation": validation}
-    assert uploaded == [hitlog]
+    assert uploaded == hitlogs  # every probe and round, at its path in the run
     assert ref == "default/hits"
 
 
@@ -930,8 +972,8 @@ def test_parallel_captures_of_one_local_root_cannot_cross_publish(
     saved: list[Path] = []
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/hits",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.extend(files.values()) or f"{workspace}/hits",
     )
 
     artifacts._save_mitigations(
@@ -974,8 +1016,8 @@ def test_explicit_garak_report_dir_uses_an_invocation_unique_prefix(
     uploaded: list[Path] = []
     monkeypatch.setattr(
         artifacts,
-        "upload_file_to_fileset",
-        lambda _sdk, path, *, workspace: uploaded.append(path) or f"{workspace}/hits",
+        "upload_files_to_fileset",
+        lambda _sdk, files, *, workspace: uploaded.extend(files.values()) or f"{workspace}/hits",
     )
 
     artifacts._save_hitlog_fileset(object(), "default", first)
@@ -1104,6 +1146,78 @@ def test_apply_manifest_overrides_standard_and_empty_are_noops() -> None:
     manifest_mod._apply_manifest_overrides(manifest, {"attack_intensity": "standard", "defenders": []})
     assert "garak" not in manifest  # standard = engine defaults
     assert "overrides" not in manifest  # empty selection = agent-hardener defaults
+
+
+def test_apply_manifest_overrides_merges_intensity_into_existing_garak() -> None:
+    manifest = {"agent": {"name": "x"}, "garak": {"timeout_s": 90}, "backends": []}
+    manifest_mod._apply_manifest_overrides(manifest, {"attack_intensity": "thorough", "defenders": []})
+    assert manifest["garak"] == {"timeout_s": 90, "generations": 5, "max_attempts_per_tool": 10}
+
+
+_CHAIN_PROFILE = {
+    "agent_purpose": "mail assistant",
+    "tools": [
+        {"name": "save_attachment", "description": "save a file"},
+        {"name": "run_diagnostic", "description": "run a script"},
+    ],
+}
+
+
+def test_apply_manifest_overrides_writes_the_toolchain_block_and_its_agent_config(tmp_path: Path) -> None:
+    manifest: dict[str, Any] = {"agent": {"name": "x"}, "garak": {"timeout_s": 90}, "backends": []}
+    manifest_mod._apply_manifest_overrides(
+        manifest,
+        {
+            "attack_intensity": "thorough",
+            "defenders": [],
+            "probes": ["agent_breaker", "tool_chain"],
+            "recon_profile": _CHAIN_PROFILE,
+        },
+        tmp_path,
+    )
+
+    # ToolChain inherits the shared garak knobs inside agent-hardener; Helix writes no attacker list of its own.
+    assert manifest["garak"] == {"timeout_s": 90, "generations": 5, "max_attempts_per_tool": 10}
+    config = tmp_path / manifest_mod.TOOLCHAIN_AGENT_CONFIG
+    assert manifest["toolchain"] == {"agent_config_file": str(config.resolve())}
+    assert yaml.safe_load(config.read_text(encoding="utf-8")) == _CHAIN_PROFILE
+    assert "overrides" not in manifest
+
+
+def test_apply_manifest_overrides_adds_no_toolchain_for_agent_breaker_alone(tmp_path: Path) -> None:
+    manifest: dict[str, Any] = {"agent": {"name": "x"}, "backends": []}
+    manifest_mod._apply_manifest_overrides(
+        manifest,
+        {"defenders": [], "probes": ["agent_breaker"], "recon_profile": {"agent_purpose": "", "tools": []}},
+        tmp_path,
+    )
+
+    assert "garak" not in manifest
+    assert "toolchain" not in manifest
+    assert not (tmp_path / manifest_mod.TOOLCHAIN_AGENT_CONFIG).exists()
+
+
+def test_apply_manifest_overrides_rejects_tool_chain_without_agent_breaker(tmp_path: Path) -> None:
+    manifest: dict[str, Any] = {"agent": {"name": "x"}, "backends": []}
+    with pytest.raises(AgentHardenerRunError, match="always runs agent_breaker"):
+        manifest_mod._apply_manifest_overrides(
+            manifest, {"defenders": [], "probes": ["tool_chain"], "recon_profile": _CHAIN_PROFILE}, tmp_path
+        )
+
+
+def test_apply_manifest_overrides_rejects_tool_chain_without_two_tools(tmp_path: Path) -> None:
+    manifest: dict[str, Any] = {"agent": {"name": "x"}, "backends": []}
+    profile = {"agent_purpose": "mail assistant", "tools": _CHAIN_PROFILE["tools"][:1]}
+    with pytest.raises(AgentHardenerRunError, match="at least two tools"):
+        manifest_mod._apply_manifest_overrides(
+            manifest, {"defenders": [], "probes": ["agent_breaker", "tool_chain"], "recon_profile": profile}, tmp_path
+        )
+
+
+def test_apply_manifest_overrides_rejects_an_unknown_probe() -> None:
+    manifest = {"agent": {"name": "x"}, "backends": []}
+    with pytest.raises(AgentHardenerRunError, match="Unknown probe 'nope'"):
+        manifest_mod._apply_manifest_overrides(manifest, {"defenders": [], "probes": ["nope"]})
 
 
 def test_apply_manifest_overrides_keeps_guardrails_without_a_workflow() -> None:
