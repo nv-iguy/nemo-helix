@@ -26,7 +26,8 @@ export type AttackStatus =
   | 'tool_failed'
   | 'unverified';
 // `unverified`: nothing of ours stopped the attack, though the detector saw no success (or the agent declined).
-export type AttackOutcome = 'blocked' | 'landed' | 'unverified' | 'error';
+// `skipped`: the hit's chain could not be built (a step without a trace), so it was never replayed.
+export type AttackOutcome = 'blocked' | 'landed' | 'unverified' | 'skipped' | 'error';
 
 export type BenignStatus =
   | 'passed'
@@ -47,6 +48,12 @@ export interface ValidationAttackRow {
   status?: AttackStatus;
   outcome?: AttackOutcome;
   confidence?: number;
+  // ToolChain hits only: the replayed chain, and the earlier steps a guardrail or network policy stopped.
+  chain_replay?: {
+    total_steps: number;
+    completed_steps: number;
+    blocked_steps?: { chain_step: number; status: string }[];
+  };
 }
 
 export interface ValidationBenignRow {
@@ -68,6 +75,7 @@ export interface ValidationSummary {
   // Counted by outcome; absent from results written before the traces labels.
   attacks_landed?: number;
   attacks_unverified?: number;
+  attacks_skipped?: number;
   benign_served?: number;
   benign_refused?: number;
   benign_not_counted?: number;

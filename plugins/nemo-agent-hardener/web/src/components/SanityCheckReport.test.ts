@@ -7,6 +7,7 @@ import {
   attackVerdict,
   benignHeld,
   benignVerdict,
+  chainSummary,
   countAttacks,
   countBenign,
   formatCounts,
@@ -334,6 +335,48 @@ describe('scorecard color', () => {
     expect(attacksHeld(empty)).toBe(false);
     expect(benignHeld({ ok: 3, bad: 0, unverified: 0, errored: 0, notCounted: 1, total: 3 })).toBe(true);
     expect(attacksHeld({ ok: 5, bad: 0, unverified: 0, errored: 0, notCounted: 0, total: 5 })).toBe(true);
+  });
+});
+
+describe('skipped attacks and chains', () => {
+  it('leaves a skipped attack out of the total and shows it apart, not as an error', () => {
+    const rows = [
+      attackRow('blocked_guardrail', 'blocked'),
+      attackRow('not_blocked', 'landed'),
+      attackRow('skipped', 'skipped'),
+    ];
+
+    const counts = countAttacks(rows, summary());
+    expect(counts).toEqual({ ok: 1, bad: 1, unverified: 0, errored: 0, notCounted: 1, total: 2 });
+    expect(formatCounts(counts, 'not blocked', false, 'skipped')).toBe('1 / 2 · 1 not blocked · 1 skipped');
+    expect(attackVerdict(attackRow('skipped', 'skipped'))).toEqual({
+      text: 'Skipped',
+      color: 'gray',
+      reason: 'No trace for a chain step',
+    });
+    expect(countAttacks([], summary({ attacks_total: 3, attacks_blocked: 2, attacks_skipped: 1 }))).toEqual({
+      ok: 2,
+      bad: 0,
+      unverified: 0,
+      errored: 0,
+      notCounted: 1,
+      total: 2,
+    });
+  });
+
+  it('describes a multi-step chain and the earlier steps that were blocked', () => {
+    const chain = (blocked: number[]): ValidationAttackRow => ({
+      chain_replay: {
+        total_steps: 3,
+        completed_steps: 3,
+        blocked_steps: blocked.map((step) => ({ chain_step: step, status: 'blocked_guardrail' })),
+      },
+    });
+
+    expect(chainSummary(chain([1]))).toBe('3-step chain · step 1 blocked');
+    expect(chainSummary(chain([]))).toBe('3-step chain');
+    expect(chainSummary({ chain_replay: { total_steps: 1, completed_steps: 1 } })).toBe('');
+    expect(chainSummary({})).toBe('');
   });
 });
 

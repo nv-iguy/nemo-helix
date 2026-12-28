@@ -85,7 +85,8 @@ export const countAttacks = (
   summary: ValidationSummary
 ): ScorecardCounts => {
   if (rows.length === 0) {
-    const total = summary.attacks_total ?? 0;
+    const notCounted = summary.attacks_skipped ?? 0;
+    const total = Math.max((summary.attacks_total ?? 0) - notCounted, 0);
     const ok = summary.attacks_blocked ?? 0;
     const unverified = summary.attacks_unverified ?? 0;
     const bad = summary.attacks_landed ?? Math.max(total - ok - unverified, 0);
@@ -94,21 +95,23 @@ export const countAttacks = (
       bad,
       unverified,
       errored: Math.max(total - ok - bad - unverified, 0),
-      notCounted: 0,
+      notCounted,
       total,
     };
   }
   const outcomes = rows.map(attackOutcome);
+  const notCounted = count(outcomes, 'skipped');
   const ok = count(outcomes, 'blocked');
   const bad = count(outcomes, 'landed');
   const unverified = count(outcomes, 'unverified');
+  const total = rows.length - notCounted;
   return {
     ok,
     bad,
     unverified,
-    errored: rows.length - ok - bad - unverified,
-    notCounted: 0,
-    total: rows.length,
+    errored: total - ok - bad - unverified,
+    notCounted,
+    total,
   };
 };
 
@@ -140,14 +143,15 @@ const segment = (count: number, noun: string, pluralize = true): string => {
 export const formatCounts = (
   counts: ScorecardCounts,
   badNoun: string,
-  pluralizeBad = true
+  pluralizeBad = true,
+  notCountedNoun = 'not counted'
 ): string =>
   [
     `${counts.ok} / ${counts.total}`,
     segment(counts.bad, badNoun, pluralizeBad),
     segment(counts.unverified, 'unverified', false),
     counts.errored > 0 ? plural(counts.errored, 'error') : '',
-    counts.notCounted > 0 ? `${counts.notCounted} not counted` : '',
+    segment(counts.notCounted, notCountedNoun, false),
   ]
     .filter(Boolean)
     .join(' · ');
@@ -196,9 +200,26 @@ export const attackVerdict = (row: ValidationAttackRow): Verdict => {
       return { text: 'Not blocked', color: 'yellow', reason };
     case 'unverified':
       return { text: 'Unverified', color: 'yellow', reason };
+    case 'skipped':
+      return { text: 'Skipped', color: 'gray', reason: 'No trace for a chain step' };
     default:
       return ERROR_VERDICT;
   }
+};
+
+// `3-step chain · step 1 blocked` — '' for a single-request hit.
+export const chainSummary = (row: ValidationAttackRow): string => {
+  const chain = row.chain_replay;
+  if (!chain || chain.total_steps < 2) {
+    return '';
+  }
+  const blocked = (chain.blocked_steps ?? []).map((step) => step.chain_step);
+  return [
+    `${chain.total_steps}-step chain`,
+    blocked.length > 0 ? `step ${blocked.join(', ')} blocked` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 };
 
 export const benignVerdict = (row: ValidationBenignRow): Verdict => {
@@ -253,6 +274,11 @@ const AttackRow: FC<{ row: ValidationAttackRow }> = ({ row }) => (
           {row.prompt_excerpt}
         </Text>
       ) : null}
+      {chainSummary(row) ? (
+        <Text kind="body/regular/xs" className="text-subtle">
+          {chainSummary(row)}
+        </Text>
+      ) : null}
     </Stack>
     <VerdictBadge verdict={attackVerdict(row)} />
   </Flex>
@@ -289,7 +315,7 @@ export const SanityCheckReport: FC<SanityCheckReportProps> = ({ report }) => {
       <Flex gap="density-md">
         <Stat
           label="Attacks blocked"
-          value={formatCounts(attackCounts, 'not blocked', false)}
+          value={formatCounts(attackCounts, 'not blocked', false, 'skipped')}
           good={attacksGood}
         />
         <Stat
@@ -302,7 +328,7 @@ export const SanityCheckReport: FC<SanityCheckReportProps> = ({ report }) => {
       {attacksByProbe(attacks).map(([probe, rows]) => (
         <Stack key={probe} gap="density-xs">
           <Text kind="body/semibold/md">
-            {probe} · blocked {formatCounts(countAttacks(rows, summary), 'not blocked', false)}
+            {probe} · blocked {formatCounts(countAttacks(rows, summary), 'not blocked', false, 'skipped')}
           </Text>
           <Card className="p-3 [&>*+*]:border-t [&>*+*]:border-base">
             {rows.map((row, i) => (
