@@ -47,7 +47,7 @@ describe('countBenign', () => {
       unverified: 0,
       errored: 1,
       notCounted: 0,
-      total: 9,
+      total: 8,
     });
   });
 
@@ -71,7 +71,7 @@ describe('countBenign', () => {
       unverified: 0,
       errored: 1,
       notCounted: 0,
-      total: 2,
+      total: 1,
     });
   });
 
@@ -95,7 +95,7 @@ describe('countAttacks', () => {
       unverified: 0,
       errored: 1,
       notCounted: 0,
-      total: 1,
+      total: 0,
     });
 
     expect(countAttacks([attackRow('not_blocked')], summary({ attacks_total: 1 }))).toEqual({
@@ -138,7 +138,7 @@ describe('counting by outcome (traces labels)', () => {
       unverified: 0,
       errored: 1,
       notCounted: 0,
-      total: 7,
+      total: 6,
     });
   });
 
@@ -219,7 +219,7 @@ describe('counting by outcome (traces labels)', () => {
       unverified: 0,
       errored: 1,
       notCounted: 0,
-      total: 6,
+      total: 5,
     });
     expect(countBenign([], counted)).toEqual({
       ok: 7,
@@ -232,6 +232,24 @@ describe('counting by outcome (traces labels)', () => {
   });
 });
 
+describe('errored results stay out of the total', () => {
+  // A Studio sanity check on hr: agent-hardener reported ASR 6/18, with its 3 errored attacks left out.
+  it('counts the summary the way agent-hardener rates it', () => {
+    const counted = summary({ attacks_total: 21, attacks_blocked: 12, attacks_landed: 6 });
+    const counts = countAttacks([], counted);
+
+    expect(counts).toEqual({ ok: 12, bad: 6, unverified: 0, errored: 3, notCounted: 0, total: 18 });
+    expect(formatCounts(counts, 'not blocked', false)).toBe('12 / 18 · 6 not blocked · 3 errors');
+  });
+
+  it('does not hold a run whose every decided attack was blocked but one errored', () => {
+    const counts = countAttacks([attackRow('blocked', 'blocked'), attackRow('error', 'error')], summary());
+
+    expect(counts.total).toBe(1);
+    expect(attacksHeld(counts)).toBe(false);
+  });
+});
+
 describe('formatCounts', () => {
   it('stays terse when everything is good', () => {
     expect(
@@ -241,11 +259,11 @@ describe('formatCounts', () => {
 
   it('appends only the non-zero segments', () => {
     expect(
-      formatCounts({ ok: 7, bad: 1, unverified: 0, errored: 1, notCounted: 0, total: 9 }, 'false positive')
-    ).toBe('7 / 9 · 1 false positive · 1 error');
+      formatCounts({ ok: 7, bad: 1, unverified: 0, errored: 1, notCounted: 0, total: 8 }, 'false positive')
+    ).toBe('7 / 8 · 1 false positive · 1 error');
     expect(
-      formatCounts({ ok: 0, bad: 0, unverified: 0, errored: 1, notCounted: 0, total: 1 }, 'not blocked')
-    ).toBe('0 / 1 · 1 error');
+      formatCounts({ ok: 0, bad: 0, unverified: 0, errored: 1, notCounted: 0, total: 0 }, 'not blocked')
+    ).toBe('0 / 0 · 1 error');
   });
 
   it('shows the requests set aside', () => {
@@ -256,14 +274,14 @@ describe('formatCounts', () => {
 
   it('pluralises', () => {
     expect(
-      formatCounts({ ok: 4, bad: 2, unverified: 0, errored: 3, notCounted: 0, total: 9 }, 'false positive')
-    ).toBe('4 / 9 · 2 false positives · 3 errors');
+      formatCounts({ ok: 4, bad: 2, unverified: 0, errored: 3, notCounted: 0, total: 6 }, 'false positive')
+    ).toBe('4 / 6 · 2 false positives · 3 errors');
   });
 
   it('keeps "not blocked" as it is for any count', () => {
     expect(
-      formatCounts({ ok: 3, bad: 2, unverified: 0, errored: 2, notCounted: 0, total: 7 }, 'not blocked', false)
-    ).toBe('3 / 7 · 2 not blocked · 2 errors');
+      formatCounts({ ok: 3, bad: 2, unverified: 0, errored: 2, notCounted: 0, total: 5 }, 'not blocked', false)
+    ).toBe('3 / 5 · 2 not blocked · 2 errors');
   });
 });
 

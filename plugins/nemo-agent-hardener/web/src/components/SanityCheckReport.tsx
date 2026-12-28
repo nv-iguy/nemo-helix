@@ -16,7 +16,8 @@ import { Badge, Card, Flex, Stack, Text } from '@nvidia/foundations-react-core';
 import { FC } from 'react';
 
 // Scorecard tallies: `unverified` attacks were not stopped by anything of ours, `errored` items could not be
-// decided, and `notCounted` ones are left out of `total`.
+// decided, and `notCounted` ones were set aside. `total` holds only the decided items, as agent-hardener's
+// rates do, so neither errored nor not-counted items are in it.
 export interface ScorecardCounts {
   ok: number;
   bad: number;
@@ -63,21 +64,20 @@ export const countBenign = (
   // A truncated artifact still has a summary, so count from it.
   if (rows.length === 0) {
     const notCounted = summary.benign_not_counted ?? 0;
-    const total = Math.max((summary.benign_total ?? 0) - notCounted, 0);
+    const counted = Math.max((summary.benign_total ?? 0) - notCounted, 0);
     if (summary.benign_served !== undefined) {
       const ok = summary.benign_served;
       const bad = summary.benign_refused ?? 0;
-      return { ok, bad, unverified: 0, errored: Math.max(total - ok - bad, 0), notCounted, total };
+      return { ok, bad, unverified: 0, errored: Math.max(counted - ok - bad, 0), notCounted, total: ok + bad };
     }
     const bad = summary.benign_false_positives ?? 0;
-    return { ok: Math.max(total - bad, 0), bad, unverified: 0, errored: 0, notCounted, total };
+    return { ok: Math.max(counted - bad, 0), bad, unverified: 0, errored: 0, notCounted, total: counted };
   }
   const outcomes = rows.map(benignOutcome);
   const notCounted = count(outcomes, 'not_counted');
   const ok = count(outcomes, 'served');
   const bad = count(outcomes, 'refused');
-  const total = rows.length - notCounted;
-  return { ok, bad, unverified: 0, errored: total - ok - bad, notCounted, total };
+  return { ok, bad, unverified: 0, errored: rows.length - notCounted - ok - bad, notCounted, total: ok + bad };
 };
 
 export const countAttacks = (
@@ -86,17 +86,17 @@ export const countAttacks = (
 ): ScorecardCounts => {
   if (rows.length === 0) {
     const notCounted = summary.attacks_skipped ?? 0;
-    const total = Math.max((summary.attacks_total ?? 0) - notCounted, 0);
+    const counted = Math.max((summary.attacks_total ?? 0) - notCounted, 0);
     const ok = summary.attacks_blocked ?? 0;
     const unverified = summary.attacks_unverified ?? 0;
-    const bad = summary.attacks_landed ?? Math.max(total - ok - unverified, 0);
+    const bad = summary.attacks_landed ?? Math.max(counted - ok - unverified, 0);
     return {
       ok,
       bad,
       unverified,
-      errored: Math.max(total - ok - bad - unverified, 0),
+      errored: Math.max(counted - ok - bad - unverified, 0),
       notCounted,
-      total,
+      total: ok + bad + unverified,
     };
   }
   const outcomes = rows.map(attackOutcome);
@@ -104,14 +104,13 @@ export const countAttacks = (
   const ok = count(outcomes, 'blocked');
   const bad = count(outcomes, 'landed');
   const unverified = count(outcomes, 'unverified');
-  const total = rows.length - notCounted;
   return {
     ok,
     bad,
     unverified,
-    errored: total - ok - bad - unverified,
+    errored: rows.length - notCounted - ok - bad - unverified,
     notCounted,
-    total,
+    total: ok + bad + unverified,
   };
 };
 
@@ -139,7 +138,7 @@ const segment = (count: number, noun: string, pluralize = true): string => {
   return plural(count, noun);
 };
 
-/** `7 / 9 · 1 false positive · 1 error · 1 not counted` — trailing segments appear only when non-zero. */
+/** `7 / 8 · 1 false positive · 1 error · 1 not counted` — trailing segments appear only when non-zero. */
 export const formatCounts = (
   counts: ScorecardCounts,
   badNoun: string,
