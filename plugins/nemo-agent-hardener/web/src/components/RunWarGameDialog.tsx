@@ -68,11 +68,11 @@ function textToTools(text: string): ReconToolDraft[] | null {
   const tools: ReconToolDraft[] = [];
   for (const line of text.split('\n')) {
     const trimmed = line.trim();
-    if (!trimmed) continue;
+    if (!trimmed) {continue;}
     const split = trimmed.indexOf(':');
     const name = (split === -1 ? trimmed : trimmed.slice(0, split)).trim();
     const description = split === -1 ? '' : trimmed.slice(split + 1).trim();
-    if (!name) return null;
+    if (!name) {return null;}
     tools.push({ name, description });
   }
   return tools;
@@ -231,8 +231,8 @@ export const RunWarGameDialog: FC<RunWarGameDialogProps> = ({
       return null;
     }
     const probes: ProbeName[] = [];
-    if (agentBreaker) probes.push('agent_breaker');
-    if (toolChain) probes.push('tool_chain');
+    if (agentBreaker) {probes.push('agent_breaker');}
+    if (toolChain) {probes.push('tool_chain');}
     if (!agentBreaker) {
       toast.error('Agent Breaker always runs; Tool chain is added alongside it.');
       return null;
