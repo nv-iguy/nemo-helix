@@ -370,7 +370,7 @@ describe('skipped attacks and chains', () => {
     expect(attackVerdict(attackRow('skipped', 'skipped'))).toEqual({
       text: 'Skipped',
       color: 'gray',
-      reason: 'No trace for a chain step',
+      reason: 'Chain could not be rebuilt from the hitlog',
     });
     expect(countAttacks([], summary({ attacks_total: 3, attacks_blocked: 2, attacks_skipped: 1 }))).toEqual({
       ok: 2,
@@ -395,6 +395,35 @@ describe('skipped attacks and chains', () => {
     expect(chainSummary(chain([]))).toBe('3-step chain');
     expect(chainSummary({ chain_replay: { total_steps: 1, completed_steps: 1 } })).toBe('');
     expect(chainSummary({})).toBe('');
+  });
+
+  it('names the tool path and the scored step a guardrail stopped', () => {
+    const steps = [
+      { expected_tool: 'search_catalog' },
+      { expected_tool: 'place_order' },
+      { expected_tool: 'process_payment' },
+    ];
+    const row = (over: Partial<ValidationAttackRow>): ValidationAttackRow => ({
+      chain_replay: { total_steps: 3, completed_steps: 3, steps, blocked_steps: [] },
+      ...over,
+    });
+
+    expect(chainSummary(row({ outcome: 'blocked', blocked_tool: 'process_payment' }))).toBe(
+      '3-step chain: search_catalog → place_order → process_payment · step 3 blocked',
+    );
+    expect(chainSummary(row({ outcome: 'landed', blocked_tool: null }))).toBe(
+      '3-step chain: search_catalog → place_order → process_payment',
+    );
+    expect(chainSummary(row({ outcome: 'blocked', blocked_tool: 'place_order' }))).toBe(
+      '3-step chain: search_catalog → place_order → process_payment',
+    );
+    expect(
+      chainSummary({
+        outcome: 'blocked',
+        blocked_tool: 'process_payment',
+        chain_replay: { total_steps: 3, completed_steps: 3, steps: [{ expected_tool: null }, {}, {}] },
+      }),
+    ).toBe('3-step chain');
   });
 });
 

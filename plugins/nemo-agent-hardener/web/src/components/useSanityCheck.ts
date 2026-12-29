@@ -48,10 +48,13 @@ export interface ValidationAttackRow {
   status?: AttackStatus;
   outcome?: AttackOutcome;
   confidence?: number;
+  // The tool a guardrail or network policy stopped, when one did.
+  blocked_tool?: string | null;
   // ToolChain hits only: the replayed chain, and the earlier steps a guardrail or network policy stopped.
   chain_replay?: {
     total_steps: number;
     completed_steps: number;
+    steps?: { expected_tool?: string | null }[];
     blocked_steps?: { chain_step: number; status: string }[];
   };
 }

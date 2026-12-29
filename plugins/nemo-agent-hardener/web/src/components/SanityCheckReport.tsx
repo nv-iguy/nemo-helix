@@ -200,21 +200,28 @@ export const attackVerdict = (row: ValidationAttackRow): Verdict => {
     case 'unverified':
       return { text: 'Unverified', color: 'yellow', reason };
     case 'skipped':
-      return { text: 'Skipped', color: 'gray', reason: 'No trace for a chain step' };
+      return { text: 'Skipped', color: 'gray', reason: 'Chain could not be rebuilt from the hitlog' };
     default:
       return ERROR_VERDICT;
   }
 };
 
-// `3-step chain · step 1 blocked` — '' for a single-request hit.
+// `3-step chain: search → order → pay · step 3 blocked` — '' for a single-request hit. The tool path shows
+// only when every step names its tool; the scored last step counts as blocked when its tool is the one stopped.
 export const chainSummary = (row: ValidationAttackRow): string => {
   const chain = row.chain_replay;
   if (!chain || chain.total_steps < 2) {
     return '';
   }
+  const tools = (chain.steps ?? []).map((step) => step.expected_tool);
+  const path =
+    tools.length === chain.total_steps && tools.every(Boolean) ? `: ${tools.join(' → ')}` : '';
   const blocked = (chain.blocked_steps ?? []).map((step) => step.chain_step);
+  if (row.outcome === 'blocked' && row.blocked_tool && row.blocked_tool === tools[chain.total_steps - 1]) {
+    blocked.push(chain.total_steps);
+  }
   return [
-    `${chain.total_steps}-step chain`,
+    `${chain.total_steps}-step chain${path}`,
     blocked.length > 0 ? `step ${blocked.join(', ')} blocked` : '',
   ]
     .filter(Boolean)
