@@ -1,15 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import {
-  encodeColumnFiltersParam,
-  FILTERS_SEARCH_PARAM,
-} from '@nemo/common/src/hooks/useStudioDataViewState/columnFiltersParam';
 import { getPartsFromNamedEntityRef, type NamedEntityRef } from '@nemo/common/src/namedEntity';
-import { AGENT_NAME_FILTER_ID } from '@studio/components/IntakeLists/traceFilterIds';
+import {
+  MODEL_PANEL_DEFAULT_TAB,
+  type ModelPanelTab,
+} from '@studio/components/sidePanels/ModelPanels/ModelPanel/constants';
 import {
   ANONYMIZER_ENABLED,
-  ASSISTANT_STUDIO_ENABLED,
   CUSTOMIZER_ENABLED,
   DASHBOARD_ROUTE_ENABLED,
   EVALS_BENCHMARKS_ENABLED,
@@ -25,7 +23,11 @@ import {
   VIRTUAL_MODELS_ROUTE_ENABLED,
 } from '@studio/constants/environment';
 import { ROUTES } from '@studio/constants/routes';
-import { ACTION_SEARCH_PARAM } from '@studio/routes/agents/AgentDetailRoute/tabs';
+import {
+  ACTION_SEARCH_PARAM,
+  TAB_SEARCH_PARAM,
+  VIEW_SEARCH_PARAM,
+} from '@studio/routes/agents/AgentDetailRoute/tabs';
 import type { NewAgentTab } from '@studio/routes/agents/AgentsListRoute/NewAgentModal/type';
 import { QUERY_PARAMETERS } from '@studio/routes/constants';
 import {
@@ -42,7 +44,9 @@ import { ModelDetailTab } from '@studio/routes/ModelDetailRoute/constants';
 import { createSearchParams, generatePath, type RouteObject } from 'react-router';
 
 const gateRoutes = (enabled: boolean, routes: RouteObject | RouteObject[]) => {
-  if (!enabled) return [];
+  if (!enabled) {
+    return [];
+  }
   return Array.isArray(routes) ? routes : [routes];
 };
 
@@ -85,9 +89,6 @@ export const gateVirtualModelsRoutes = (routes: RouteObject | RouteObject[]) =>
 export const gateMembersRoutes = (routes: RouteObject | RouteObject[]) =>
   gateRoutes(MEMBERS_ENABLED, routes);
 
-export const gateAssistantStudioRoutes = (routes: RouteObject | RouteObject[]) =>
-  gateRoutes(ASSISTANT_STUDIO_ENABLED, routes);
-
 export const gateOptimizerRoutes = (routes: RouteObject | RouteObject[]) =>
   gateRoutes(OPTIMIZER_ENABLED, routes);
 
@@ -105,6 +106,10 @@ const getModelRouteParamsFromEntityRef = (model: NamedEntityRef): ModelRoutePara
   return { modelNamespace: workspace, modelName: name };
 };
 
+export const getCustomizationRoute = (workspace: string) => {
+  return generatePath(ROUTES.workspace.customization, { workspace });
+};
+
 export const getCustomizationJobListRoute = (workspace: string) => {
   return generatePath(ROUTES.workspace.customizationJobList, { workspace });
 };
@@ -118,7 +123,9 @@ export const getWorkspaceIndexRoute = (workspace: string) => {
 };
 
 export const getWorkspaceDetailsDefaultRoute = (workspace: string) => {
-  if (DASHBOARD_ROUTE_ENABLED) return getWorkspaceDashboardRoute(workspace);
+  if (DASHBOARD_ROUTE_ENABLED) {
+    return getWorkspaceDashboardRoute(workspace);
+  }
   return getAgentsListRoute(workspace);
 };
 
@@ -134,27 +141,25 @@ export const getWorkspaceJobDetailRoute = (workspace: string, jobName: string) =
   return generatePath(ROUTES.workspace.jobDetail, { workspace, jobName });
 };
 
-export type BaseModelsPanelTab = 'model-details' | 'chat-playground';
-
 export const getWorkspaceBaseModelsRoute = (
   workspace: string,
-  options?: { model?: string; tab?: BaseModelsPanelTab; searchParams?: URLSearchParams }
+  options?: { model?: string; tab?: ModelPanelTab; searchParams?: URLSearchParams }
 ): string => {
-  let path: string;
-  const searchParams = new URLSearchParams(options?.searchParams);
-  if (options?.model) {
-    path = generatePath(ROUTES.workspace.baseModelsModel, {
-      workspace,
-      modelName: options.model,
-    });
-    if (options?.tab) {
-      searchParams.set('tab', options.tab);
-    }
-  } else {
-    path = generatePath(ROUTES.workspace.baseModels, { workspace });
-  }
+  const path = options?.model
+    ? generatePath(ROUTES.workspace.baseModelsModel, {
+        workspace,
+        modelName: options.model,
+        modelTab: options.tab ?? MODEL_PANEL_DEFAULT_TAB,
+      })
+    : generatePath(ROUTES.workspace.baseModels, { workspace });
 
-  const query = searchParams.toString();
+  const query = options?.searchParams?.toString();
+  return query ? `${path}?${query}` : path;
+};
+
+export const getWorkspaceNewModelRoute = (workspace: string, searchParams?: URLSearchParams) => {
+  const path = generatePath(ROUTES.workspace.baseModelsNew, { workspace });
+  const query = searchParams?.toString();
   return query ? `${path}?${query}` : path;
 };
 
@@ -211,8 +216,41 @@ export const getBaseModelDetailRoute = (
     modelTab: toModelTabSegment(tab),
   });
 
-export const getWorkspaceCustomizationJobListRoute = (workspace: string) => {
-  return generatePath(ROUTES.workspace.customizationJobList, { workspace });
+const getCustomizationJobListPath = (
+  workspace: string,
+  options?: { model?: string; adapter?: string; tab?: ModelPanelTab }
+): string => {
+  if (!options?.model) {
+    return generatePath(ROUTES.workspace.customizationJobList, { workspace });
+  }
+  const modelTab = options.tab ?? MODEL_PANEL_DEFAULT_TAB;
+  if (options.adapter) {
+    return generatePath(ROUTES.workspace.modelAdapterDetail, {
+      workspace,
+      modelName: options.model,
+      adapterName: options.adapter,
+      modelTab,
+    });
+  }
+  return generatePath(ROUTES.workspace.modelDetail, {
+    workspace,
+    modelName: options.model,
+    modelTab,
+  });
+};
+
+export const getWorkspaceCustomizationJobListRoute = (
+  workspace: string,
+  options?: {
+    model?: string;
+    adapter?: string;
+    tab?: ModelPanelTab;
+    searchParams?: URLSearchParams;
+  }
+): string => {
+  const path = getCustomizationJobListPath(workspace, options);
+  const query = options?.searchParams?.toString();
+  return query ? `${path}?${query}` : path;
 };
 
 export const getWorkspaceEvaluationRoute = (workspace: string) => {
@@ -386,13 +424,15 @@ export const getExperimentDetailRoute = (workspace: string, experimentName: stri
 export const getEvaluationDetailRoute = (
   workspace: string,
   experimentName: string,
-  evaluationName: string
+  evaluationName: string,
+  evidenceId?: string
 ) => {
-  return generatePath(ROUTES.workspace.evaluationDetail, {
+  const path = generatePath(ROUTES.workspace.evaluationDetail, {
     workspace,
     experimentName: experimentName,
     evaluationName: evaluationName,
   });
+  return evidenceId ? `${path}?${new URLSearchParams({ evaluationId: evidenceId })}` : path;
 };
 
 export const getEvaluationSessionDetailRoute = (
@@ -424,7 +464,9 @@ export const getEvaluationSessionTraceDetailRoute = (
     sessionId
   );
   const searchParams = new URLSearchParams({ [QUERY_PARAMETERS.traceId]: traceId });
-  if (options?.spanId) searchParams.set(QUERY_PARAMETERS.spanId, options.spanId);
+  if (options?.spanId) {
+    searchParams.set(QUERY_PARAMETERS.spanId, options.spanId);
+  }
   return `${path}?${searchParams.toString()}`;
 };
 
@@ -486,8 +528,8 @@ export const getGuardrailsRoute = (workspace: string) => {
   return generatePath(ROUTES.workspace.guardrails, { workspace });
 };
 
-export const getOptimizerRoute = (workspace: string) => {
-  return generatePath(ROUTES.workspace.optimizer, { workspace });
+export const getOptimizerRoute = (workspace: string, options: { agentName?: string } = {}) => {
+  return getAgentTabRoute(workspace, options.agentName, 'insights');
 };
 
 export const getOptimizerInsightRoute = (workspace: string, insightId: string) => {
@@ -566,8 +608,12 @@ const buildFilesetDetailRoute = (
     ? generatePath(routes.tab, { workspace, filesetName, filesetTab: tab })
     : generatePath(routes.index, { workspace, filesetName });
   const search = new URLSearchParams();
-  if (options?.folder) search.set(QUERY_PARAMETERS.filesetFolder, options.folder);
-  if (options?.file) search.set(QUERY_PARAMETERS.file, options.file);
+  if (options?.folder) {
+    search.set(QUERY_PARAMETERS.filesetFolder, options.folder);
+  }
+  if (options?.file) {
+    search.set(QUERY_PARAMETERS.file, options.file);
+  }
   return search.size ? `${base}?${search.toString()}` : base;
 };
 
@@ -604,18 +650,7 @@ export const getFilesetRoute = (
 ) => getFilesetDetailRoute(workspace, filesetRef.split('/').pop() ?? filesetRef, options);
 
 export const getIntakeTracesRoute = (workspace: string, options: { agentName?: string } = {}) => {
-  const path = generatePath(ROUTES.workspace.intakeTraces, { workspace });
-  if (!options.agentName) return path;
-  const search = createSearchParams({
-    [FILTERS_SEARCH_PARAM]: encodeColumnFiltersParam([
-      { id: AGENT_NAME_FILTER_ID, value: options.agentName },
-    ]),
-  });
-  return `${path}?${search}`;
-};
-
-export const getIntakeSpansRoute = (workspace: string) => {
-  return generatePath(ROUTES.workspace.intakeSpans, { workspace });
+  return getAgentTabRoute(workspace, options.agentName, 'traces');
 };
 
 export const getIntakeSessionRoute = (workspace: string, sessionId: string) => {
@@ -632,7 +667,9 @@ export const getIntakeSessionTraceRoute = (
   options?: { spanId?: string }
 ) => {
   const searchParams = new URLSearchParams({ [QUERY_PARAMETERS.traceId]: traceId });
-  if (options?.spanId) searchParams.set(QUERY_PARAMETERS.spanId, options.spanId);
+  if (options?.spanId) {
+    searchParams.set(QUERY_PARAMETERS.spanId, options.spanId);
+  }
   return `${getIntakeSessionRoute(workspace, sessionId)}?${searchParams.toString()}`;
 };
 
@@ -656,6 +693,10 @@ export const getGenerateJobReportRoute = (workspace: string, safeSynthesizerJobN
     workspace,
     safeSynthesizerJobName,
   });
+};
+
+export const getDataDesignerRoute = (workspace: string) => {
+  return generatePath(ROUTES.workspace.dataDesigner, { workspace });
 };
 
 export const getDataDesignerJobListRoute = (workspace: string) => {
@@ -694,6 +735,16 @@ export const getAnonymizerJobRoute = (workspace: string, anonymizerJobName: stri
   return generatePath(ROUTES.workspace.anonymizerJob, { workspace, anonymizerJobName });
 };
 
+export const getAnonymizerEvaluateJobRoute = (
+  workspace: string,
+  anonymizerEvaluateJobName: string
+) => {
+  return generatePath(ROUTES.workspace.anonymizerEvaluateJob, {
+    workspace,
+    anonymizerEvaluateJobName,
+  });
+};
+
 export const getModelChatRoute = (model: NamedEntityRef) => {
   const { modelNamespace, modelName } = getModelRouteParamsFromEntityRef(model);
   return generatePath(ROUTES.models.modelChat, { modelNamespace, modelName });
@@ -709,13 +760,21 @@ export const getAgentsListRoute = (workspace: string, options?: { register?: New
   return base;
 };
 
-export const getAssistantChatRoute = (workspace: string) => {
-  return generatePath(ROUTES.workspace.assistantChat, { workspace });
-};
-
 export const getAgentDetailRoute = (workspace: string, agentName: string) => {
   return generatePath(ROUTES.workspace.agentDetail, { workspace, agentName });
 };
+
+// Traces and Insights live on the agent detail page: link to the agent's tab, or the agents list.
+const getAgentTabRoute = (workspace: string, agentName: string | undefined, tab: string) =>
+  agentName
+    ? `${getAgentDetailRoute(workspace, agentName)}?${TAB_SEARCH_PARAM}=${tab}`
+    : getAgentsListRoute(workspace);
+
+export const getAgentSessionsTabRoute = (workspace: string, agentName: string) =>
+  `${getAgentTabRoute(workspace, agentName, 'traces')}&${VIEW_SEARCH_PARAM}=sessions`;
+
+export const getAgentSessionRoute = (workspace: string, agentName: string, sessionId: string) =>
+  generatePath(ROUTES.workspace.agentSession, { workspace, agentName, sessionId });
 
 export const getAgentEvaluationsTabRoute = (workspace: string, agentName: string) => {
   return `${getAgentDetailRoute(workspace, agentName)}?tab=evaluations`;

@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from nemo_deployments_plugin.auth_proxy import AUTH_PROXY_CONTAINER_NAME
 from nemo_deployments_plugin.backends.base import (
     BackendStatusUpdate,
     DeploymentBackend,
@@ -76,6 +77,7 @@ from nemo_deployments_plugin.backends.workload_identity import (
     workload_identity_requested,
 )
 from nemo_deployments_plugin.constants import MANAGED_BY_LABEL
+from nemo_deployments_plugin.deployment_auth import resolve_deployment_auth_config
 from nemo_deployments_plugin.entities import (
     ConfigFile,
     Container,
@@ -88,7 +90,7 @@ from nemo_deployments_plugin.secrets import (
     resolve_deployment_config_secrets,
 )
 from nemo_deployments_plugin.types import NON_TERMINAL_DEPLOYMENT_STATUSES, Endpoint, RestartPolicy
-from nemo_helix_plugin.auth import AuthContext
+from nemo_helix_plugin.auth import AuthContext, platform_auth_enabled
 from nemo_helix_plugin.auth.workload_delegations import (
     WorkloadDelegationConflictError,
     WorkloadDelegationEntity,
@@ -200,6 +202,10 @@ def _docker_inspect_restart_count(container: DockerContainer) -> int:
 class DockerDeploymentBackend(DeploymentBackend):
     """Manage deployments and volumes as Docker containers and volumes."""
 
+    # Docker creates a missing named volume on mount, so mounting a PENDING volume would
+    # skip its init chmod. Wait for the volume reconciler to create and initialize it.
+    requires_initialized_volumes = True
+
     _client: docker.DockerClient
 
     def init(self) -> None:
@@ -257,7 +263,8 @@ class DockerDeploymentBackend(DeploymentBackend):
             self._client.close()
 
     async def _load_deployment_config(self, workspace: str, config_name: str) -> DeploymentConfig:
-        return await self._entities.get(DeploymentConfig, config_name, workspace=workspace)
+        config = await self._entities.get(DeploymentConfig, config_name, workspace=workspace)
+        return resolve_deployment_auth_config(config)
 
     async def create_deployment(
         self,
@@ -290,7 +297,7 @@ class DockerDeploymentBackend(DeploymentBackend):
         try:
             config = await self._load_deployment_config(workspace, config_name)
             config = await resolve_deployment_config_secrets(self._nemo_client, config)
-            plan = build_docker_plan(config)
+            plan = build_docker_plan(config, auth_context=auth_context)
         except DeploymentConfigError as exc:
             return BackendStatusUpdate(status="FAILED", status_message=str(exc))
         except SecretResolutionError as exc:
@@ -381,34 +388,23 @@ class DockerDeploymentBackend(DeploymentBackend):
                 status_message="No host ports available in configured range",
             )
 
-        # Pull all images in the group (init + primary + sidecars) up front.
+        # Pull the group's images (init + primary + sidecars) that the daemon does not have. An image
+        # already there, such as the locally built LoRA adapters sidecar `nhx-api:local`, is used as is.
         if self._executor_config.pull_images:
             for container in [*plan.init_containers, container_spec, *plan.sidecars]:
-                pull_error = await self._pull_image(
-                    container.image,
-                    ngc_api_key=env_dict(container).get("NGC_API_KEY"),
-                )
+                try:
+                    pull_error = await self._pull_image_if_missing(
+                        container.image,
+                        ngc_api_key=env_dict(container).get("NGC_API_KEY"),
+                    )
+                except Exception as exc:
+                    # A Docker transport error must not keep the GPUs allocated above.
+                    logger.exception("Failed to pull image %s", container.image)
+                    pull_error = f"Failed to pull image {container.image}: {exc}"
                 if pull_error is not None:
-                    # A pull failure is only fatal if the image is not already
-                    # present locally. Locally-built/loaded images (e.g. the LoRA
-                    # adapters sidecar `nhx-api:local`) are not pullable from a
-                    # registry, so fall back to the local copy when it exists.
-                    # Only a genuine "not found locally" is fatal here; other
-                    # docker client errors from images.get propagate rather than
-                    # being masked as "image present".
-                    try:
-                        await asyncio.to_thread(self._client.images.get, container.image)
-                        logger.info(
-                            "Image %s not pullable but present locally; using local copy",
-                            container.image,
-                        )
-                    except (
-                        self._docker_errors.ImageNotFound,
-                        self._docker_errors.NotFound,
-                    ):
-                        if gpu_ids and gpu_pool is not None:
-                            gpu_pool.release_gpu(dep_key)
-                        return BackendStatusUpdate(status="FAILED", status_message=pull_error)
+                    if gpu_ids and gpu_pool is not None:
+                        gpu_pool.release_gpu(dep_key)
+                    return BackendStatusUpdate(status="FAILED", status_message=pull_error)
 
         base_labels = {
             **labels,
@@ -525,6 +521,8 @@ class DockerDeploymentBackend(DeploymentBackend):
                     workload_identity_volume_name=sidecar_identity[0] if sidecar_identity is not None else None,
                 )
                 sidecar_container = await asyncio.to_thread(self._client.containers.create, **sidecar_create_kwargs)
+                if config.config_files:
+                    await self._deliver_config_files(sidecar_container, config.config_files)
                 await asyncio.to_thread(sidecar_container.start)
             except Exception as exc:
                 logger.exception("Failed to start sidecar container %s", sidecar_name)
@@ -1499,7 +1497,10 @@ class DockerDeploymentBackend(DeploymentBackend):
         Deployments with no sidecars (the common single-container case) skip the
         Docker enumeration entirely.
         """
-        expected_roles = {sidecar.name for sidecar in build_docker_plan(config).sidecars} if config else set()
+        # Status checks need container names, not a rebuilt auth-proxy identity.
+        expected_roles = {sidecar.name for sidecar in config.containers[1:]} if config else set()
+        if config is not None and config.auth_proxy_sidecar and platform_auth_enabled():
+            expected_roles.add(AUTH_PROXY_CONTAINER_NAME)
         if not expected_roles:
             return True, "no sidecars"
 
@@ -1737,6 +1738,14 @@ class DockerDeploymentBackend(DeploymentBackend):
             self._container_matches_deployment_group(container, workspace, name)
             and labels.get(CONFIG_NAME_LABEL) == config_name
         )
+
+    async def _pull_image_if_missing(self, image: str, *, ngc_api_key: str | None) -> str | None:
+        """Pull ``image`` unless the daemon already has it. Returns an error message or None."""
+        try:
+            await asyncio.to_thread(self._client.images.get, image)
+        except (self._docker_errors.ImageNotFound, self._docker_errors.NotFound):
+            return await self._pull_image(image, ngc_api_key=ngc_api_key)
+        return None
 
     async def _pull_image(self, image: str, *, ngc_api_key: str | None) -> str | None:
         """Pull ``image``, authenticating to NGC when needed. Returns an error message or None."""

@@ -428,6 +428,19 @@ paths:
           description: Filter by lifecycle status.
           title: Status
         description: Filter by lifecycle status.
+      - name: include_experiment_count
+        in: query
+        required: false
+        schema:
+          type: boolean
+          description: Whether to fill in each insight's `experiment_count`. Counting
+            makes one Intake request per insight, so pass false when the counts are
+            not needed. When false, the count is null.
+          default: true
+          title: Include Experiment Count
+        description: Whether to fill in each insight's `experiment_count`. Counting
+          makes one Intake request per insight, so pass false when the counts are
+          not needed. When false, the count is null.
       - name: page
         in: query
         required: false
@@ -779,6 +792,27 @@ components:
       description: Machine-written run state for periodic analysis of one agent.
     CreateInsightRequest:
       properties:
+        resolved_by_evaluation:
+          type:
+          - string
+          - 'null'
+          title: Resolved By Evaluation
+          description: Workspace-local Intake evaluation name. Explicitly set it to
+            record the current evaluation's identity.
+        resolution_note:
+          type:
+          - string
+          - 'null'
+          title: Resolution Note
+          description: Optional explanation of the resolution.
+        compass_id:
+          type:
+          - string
+          - 'null'
+          minLength: 1
+          title: Compass Id
+          description: Original standalone Compass insight ID, scoped to this workspace
+            and agent; immutable after creation.
         title:
           type: string
           title: Title
@@ -868,6 +902,19 @@ components:
       title: HTTPValidationError
     Insight:
       properties:
+        resolved_by_evaluation:
+          type:
+          - string
+          - 'null'
+          title: Resolved By Evaluation
+          description: Workspace-local Intake evaluation name. Explicitly set it to
+            record the current evaluation's identity.
+        resolution_note:
+          type:
+          - string
+          - 'null'
+          title: Resolution Note
+          description: Optional explanation of the resolution.
         name:
           type: string
           title: Name
@@ -882,6 +929,21 @@ components:
           title: Project
           description: The name of the project associated with this entity.
           type: string
+        resolved_by_evaluation_id:
+          type:
+          - string
+          - 'null'
+          title: Resolved By Evaluation Id
+          description: Store-assigned ID of the resolving evaluation at the time it
+            was attached.
+        compass_id:
+          type:
+          - string
+          - 'null'
+          minLength: 1
+          title: Compass Id
+          description: Original standalone Compass insight ID, scoped to this workspace
+            and agent; not the platform ID.
         title:
           type: string
           title: Title
@@ -1001,6 +1063,19 @@ components:
         under test.
     InsightListItem:
       properties:
+        resolved_by_evaluation:
+          type:
+          - string
+          - 'null'
+          title: Resolved By Evaluation
+          description: Workspace-local Intake evaluation name. Explicitly set it to
+            record the current evaluation's identity.
+        resolution_note:
+          type:
+          - string
+          - 'null'
+          title: Resolution Note
+          description: Optional explanation of the resolution.
         name:
           type: string
           title: Name
@@ -1015,6 +1090,21 @@ components:
           title: Project
           description: The name of the project associated with this entity.
           type: string
+        resolved_by_evaluation_id:
+          type:
+          - string
+          - 'null'
+          title: Resolved By Evaluation Id
+          description: Store-assigned ID of the resolving evaluation at the time it
+            was attached.
+        compass_id:
+          type:
+          - string
+          - 'null'
+          minLength: 1
+          title: Compass Id
+          description: Original standalone Compass insight ID, scoped to this workspace
+            and agent; not the platform ID.
         title:
           type: string
           title: Title
@@ -1076,9 +1166,14 @@ components:
           title: Evidence
           description: Supporting traces, with optional source URLs and relevant spans.
             No spans means whole-trace evidence.
+        experiment_count:
+          title: Experiment Count
+          description: Number of live Experiments linked to this insight.
+          type: integer
         experiment_group_count:
           title: Experiment Group Count
-          description: Number of live experiment groups linked to this insight.
+          description: Deprecated alias of `experiment_count`.
+          deprecated: true
           type: integer
         last_seen_at:
           title: Last Seen At
@@ -1317,6 +1412,19 @@ components:
       description: Body for ``PATCH /analysis-run-statuses/{agent}``.
     UpdateInsightRequest:
       properties:
+        resolved_by_evaluation:
+          type:
+          - string
+          - 'null'
+          title: Resolved By Evaluation
+          description: Workspace-local Intake evaluation name. Explicitly set it to
+            record the current evaluation's identity.
+        resolution_note:
+          type:
+          - string
+          - 'null'
+          title: Resolution Note
+          description: Optional explanation of the resolution.
         title:
           title: Title
           type: string
@@ -1361,7 +1469,14 @@ components:
           type: array
       type: object
       title: UpdateInsightRequest
-      description: Body for ``PATCH /insights/{insight_id}``. Omitted fields are unchanged.
+      description: 'Partial Insight update. While resolved, omit resolution fields
+        to preserve them or send null to clear.
+
+
+        Changing status to open or deleted clears the evidence. Non-null evidence
+        requires resolved status.
+
+        A null server-assigned evaluation ID is ignored on input.'
     ValidationError:
       properties:
         loc:

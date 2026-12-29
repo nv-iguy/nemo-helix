@@ -10,23 +10,11 @@ import type {
   ModelEntity,
   ModelEntityFilter,
   ModelEntitysPage,
+  ModelsListModelsParams,
 } from '@nemo/sdk/generated/platform/schema';
 import { ModelEntitySortField } from '@nemo/sdk/generated/platform/schema/ModelEntitySortField';
-import { useInfiniteQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { useCallback, useMemo } from 'react';
-
-const SORT_COMPARATORS: Record<ModelEntitySortField, (a: ModelEntity, b: ModelEntity) => number> = {
-  [ModelEntitySortField.name]: (a, b) => (a.name ?? '').localeCompare(b.name ?? ''),
-  [ModelEntitySortField['-name']]: (a, b) => (b.name ?? '').localeCompare(a.name ?? ''),
-  [ModelEntitySortField.created_at]: (a, b) =>
-    (a.created_at ?? '').localeCompare(b.created_at ?? ''),
-  [ModelEntitySortField['-created_at']]: (a, b) =>
-    (b.created_at ?? '').localeCompare(a.created_at ?? ''),
-  [ModelEntitySortField.updated_at]: (a, b) =>
-    (a.updated_at ?? '').localeCompare(b.updated_at ?? ''),
-  [ModelEntitySortField['-updated_at']]: (a, b) =>
-    (b.updated_at ?? '').localeCompare(a.updated_at ?? ''),
-};
 
 /**
  * Widened input type for `useBaseModels({ filter })`. The generated SDK models
@@ -59,33 +47,59 @@ export interface UseBaseModelsResult {
 export const getBaseModelsQueryKeyPrefix = (workspace: string) => [
   QUERY_PREFIX_ENTITY_STORE,
   'base-models',
-  'infinite',
   workspace,
 ];
+
+export const getBaseModelsChangedQueryKey = (workspace: string) =>
+  workspace === DEFAULT_NAMESPACE
+    ? [QUERY_PREFIX_ENTITY_STORE, 'base-models']
+    : getBaseModelsQueryKeyPrefix(workspace);
 
 const getBaseModelsQueryKey = (
   workspace: string,
   filter?: ModelEntityFilterInput,
   sort?: ModelEntitySortField
-) => [...getBaseModelsQueryKeyPrefix(workspace), filter, sort];
+) => [...getBaseModelsQueryKeyPrefix(workspace), 'infinite', filter, sort];
+
+const getBaseModelsCountQueryKey = (workspace: string, filter?: ModelEntityFilterInput) => [
+  ...getBaseModelsQueryKeyPrefix(workspace),
+  'count',
+  filter,
+];
+
+const getTotalResults = (page: ModelEntitysPage) =>
+  page.pagination?.total_results ?? page.data.length;
+
+const listWithDefaultModels = (workspace: string, params: ModelsListModelsParams) => {
+  if (workspace === DEFAULT_NAMESPACE) {
+    return modelsListModels(workspace, params);
+  }
+  return modelsListModels('-', {
+    ...params,
+    workspaces: `${workspace},${DEFAULT_NAMESPACE}`,
+    distinct_on: 'name',
+  });
+};
 
 const getNextPageParam = (lastPage: ModelEntitysPage) => {
-  if (!lastPage.pagination) return undefined;
+  if (!lastPage.pagination) {
+    return undefined;
+  }
   const { page, total_pages } = lastPage.pagination;
   return page < total_pages ? page + 1 : undefined;
 };
 
 /**
- * Fetches base models from the current workspace and the default workspace,
- * merges the results, deduplicates by name (workspace models take precedence),
- * and filters to only true base models.
+ * Fetches base models from the current workspace together with the default
+ * workspace. The API keeps one model per name, with workspace models taking
+ * precedence.
  *
  * Pagination is consumer-driven via `fetchNextPage` / `hasNextPage` /
  * `isFetchingNextPage`, following the same pattern as {@link useFilesetsInfinite}.
  *
- * Queries both workspaces because base models typically live in the `default`
- * workspace (auto-discovered from providers like nvidia-build), but users may
- * also register providers in their own workspace.
+ * Includes the default workspace because base models typically live there
+ * (auto-discovered from providers like nvidia-build), but users may also
+ * register providers in their own workspace.
  */
 export function useBaseModels({
   workspace,
@@ -93,19 +107,13 @@ export function useBaseModels({
   sort = ModelEntitySortField.name,
   enabled = true,
 }: UseBaseModelsOptions): UseBaseModelsResult {
-  const isDefaultWorkspace = workspace === DEFAULT_NAMESPACE;
-
-  const baseQuery = {
-    // Cast reflects the SDK's scalar-only modeling of filter fields; see ModelEntityFilterInput.
-    filter: { base_model: false, ...filter } as ModelEntityFilter,
-    page_size: DEFAULT_PAGE_SIZE,
-  };
-
-  const workspaceQuery = useInfiniteQuery({
+  const query = useInfiniteQuery({
     queryKey: getBaseModelsQueryKey(workspace, filter, sort),
     queryFn: ({ pageParam }) =>
-      modelsListModels(workspace, {
-        ...baseQuery,
+      listWithDefaultModels(workspace, {
+        // Cast reflects the SDK's scalar-only modeling of filter fields; see ModelEntityFilterInput.
+        filter: { base_model: false, ...filter } as ModelEntityFilter,
+        page_size: DEFAULT_PAGE_SIZE,
         sort,
         page: pageParam,
       }),
@@ -114,66 +122,54 @@ export function useBaseModels({
     initialPageParam: 1,
   });
 
-  const defaultQuery = useInfiniteQuery({
-    queryKey: getBaseModelsQueryKey(DEFAULT_NAMESPACE, filter, sort),
-    queryFn: ({ pageParam }) =>
-      modelsListModels(DEFAULT_NAMESPACE, {
-        ...baseQuery,
-        sort,
-        page: pageParam,
-      }),
-    getNextPageParam,
-    enabled: enabled && !isDefaultWorkspace,
-    initialPageParam: 1,
-  });
-
-  const hasNextPage =
-    workspaceQuery.hasNextPage || (!isDefaultWorkspace && defaultQuery.hasNextPage);
-
-  const isFetchingNextPage =
-    workspaceQuery.isFetchingNextPage || (!isDefaultWorkspace && defaultQuery.isFetchingNextPage);
+  const { hasNextPage, isFetchingNextPage, fetchNextPage: fetchNextQueryPage, refetch } = query;
 
   const fetchNextPage = useCallback(async () => {
-    const promises: Promise<unknown>[] = [];
-    if (workspaceQuery.hasNextPage && !workspaceQuery.isFetchingNextPage) {
-      promises.push(workspaceQuery.fetchNextPage());
+    if (hasNextPage && !isFetchingNextPage) {
+      await fetchNextQueryPage();
     }
-    if (!isDefaultWorkspace && defaultQuery.hasNextPage && !defaultQuery.isFetchingNextPage) {
-      promises.push(defaultQuery.fetchNextPage());
-    }
-    await Promise.all(promises);
-  }, [workspaceQuery, defaultQuery, isDefaultWorkspace]);
+  }, [hasNextPage, isFetchingNextPage, fetchNextQueryPage]);
 
-  const models = useMemo(() => {
-    const workspaceModels = workspaceQuery.data?.pages.flatMap((page) => page.data) ?? [];
-    const defaultModels = isDefaultWorkspace
-      ? []
-      : (defaultQuery.data?.pages.flatMap((page) => page.data) ?? []);
-
-    // Workspace models take precedence
-    const seen = new Set(workspaceModels.map((m) => m.name));
-    const merged = [...workspaceModels, ...defaultModels.filter((m) => !seen.has(m.name))];
-
-    // Client-side sort is required even though the backend now sorts each query:
-    // we merge two independently-sorted streams (workspace + default), so the
-    // concatenated result needs to be re-sorted to produce a single ordered list.
-    return merged.filter(isBaseModel).sort(SORT_COMPARATORS[sort]);
-  }, [workspaceQuery.data, defaultQuery.data, isDefaultWorkspace, sort]);
+  const models = useMemo(
+    () => query.data?.pages.flatMap((page) => page.data).filter(isBaseModel) ?? [],
+    [query.data]
+  );
 
   return {
     models,
-    isLoading: workspaceQuery.isLoading || (!isDefaultWorkspace && defaultQuery.isLoading),
-    isError: workspaceQuery.isError || defaultQuery.isError,
-    error: workspaceQuery.error ?? defaultQuery.error ?? null,
+    isLoading: query.isLoading,
+    isError: query.isError,
+    error: query.error,
     hasNextPage,
     isFetchingNextPage,
-    isFetchNextPageError:
-      workspaceQuery.isFetchNextPageError ||
-      (!isDefaultWorkspace && defaultQuery.isFetchNextPageError),
+    isFetchNextPageError: query.isFetchNextPageError,
     fetchNextPage,
     refetch: () => {
-      workspaceQuery.refetch();
-      if (!isDefaultWorkspace) defaultQuery.refetch();
+      void refetch();
     },
   };
+}
+
+export interface UseBaseModelsCountOptions {
+  workspace: string;
+  filter?: Omit<ModelEntityFilterInput, 'name'>;
+  enabled?: boolean;
+}
+
+export function useBaseModelsCount({
+  workspace,
+  filter,
+  enabled = true,
+}: UseBaseModelsCountOptions): number | undefined {
+  const { data } = useQuery({
+    queryKey: getBaseModelsCountQueryKey(workspace, filter),
+    queryFn: () =>
+      listWithDefaultModels(workspace, {
+        filter: { base_model: false, ...filter } as ModelEntityFilter,
+        page_size: 1,
+      }),
+    select: getTotalResults,
+    enabled,
+  });
+  return data;
 }

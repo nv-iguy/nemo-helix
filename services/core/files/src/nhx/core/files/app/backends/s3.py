@@ -18,9 +18,9 @@ from io import BufferedReader, RawIOBase
 from time import monotonic
 from typing import Any, AsyncIterator, NoReturn
 
-import aioboto3
 import aiohttp
 import boto3
+from aiobotocore.session import AioSession, get_session
 from anyio import create_task_group, from_thread, to_thread
 from boto3.s3.transfer import TransferConfig
 from botocore.config import Config as BotoConfig
@@ -180,12 +180,12 @@ _metadata_generation = 0
 class S3StorageImpl(StorageImpl):
     config: S3StorageConfig
     secrets: dict[str, str]
-    _session: aioboto3.Session = field(init=False)
+    _session: AioSession = field(init=False)
     _snapshot: _ObjectSnapshot | None = field(default=None, init=False)
 
     def __post_init__(self):
-        self._session = aioboto3.Session()
-        self._session._session.register("before-call.s3.DeleteObjects", _add_content_md5_header)
+        self._session = get_session()
+        self._session.register("before-call.s3.DeleteObjects", _add_content_md5_header)
 
     def _get_client_kwargs(self) -> dict[str, Any]:
         """Build kwargs for creating S3 client."""
@@ -251,7 +251,7 @@ class S3StorageImpl(StorageImpl):
     async def _metadata_cache_key(self, path: str) -> tuple[str, str, str] | None:
         """Scope metadata to resolved credentials, without retaining secret text."""
         if self.config.use_sdk_auth:
-            credentials = await self._session._session.get_credentials()
+            credentials = await self._session.get_credentials()
             if credentials is None:
                 return None
             frozen = await credentials.get_frozen_credentials()
@@ -279,10 +279,13 @@ class S3StorageImpl(StorageImpl):
     @asynccontextmanager
     async def _client(self) -> AsyncIterator[S3Client]:
         """Create an S3 client context manager."""
-        async with self._session.client("s3", **self._get_client_kwargs()) as client:
+        async with self._session.create_client("s3", **self._get_client_kwargs()) as client:
             yield client
 
     async def list_files(self, path: str | None = None) -> list[FileInfo]:
+        return [file async for file in self.iter_files(path)]
+
+    async def iter_files(self, path: str | None = None) -> AsyncIterator[FileInfo]:
         """List files in the S3 bucket under the given path.
 
         The query prefix is the fileset's storage boundary (``prefix/``) plus
@@ -298,7 +301,6 @@ class S3StorageImpl(StorageImpl):
         boundary = self._storage_boundary()
         prefix = boundary + (path or "")
 
-        files = []
         async with self._client() as client:
             try:
                 paginator = client.get_paginator("list_objects_v2")
@@ -313,11 +315,9 @@ class S3StorageImpl(StorageImpl):
 
                         # Skip "directory" markers (keys ending with /)
                         if relative_path and not relative_path.endswith("/"):
-                            files.append(FileInfo(path=relative_path, size=obj["Size"]))
+                            yield FileInfo(path=relative_path, size=obj["Size"])
             except ClientError as e:
                 _raise_for_s3_error(e, f"listing bucket {self.config.bucket}")
-
-        return files
 
     async def download(self, path: str, byte_range: ByteRange | None) -> AsyncIterator[bytes]:
         """Download a file from S3 using a presigned URL."""
@@ -539,10 +539,9 @@ class S3StorageImpl(StorageImpl):
                 ):
                     owned_keys = [obj["Key"] for obj in page.get("Contents", []) if self._owns_key(obj["Key"])]
                     if owned_keys:
-                        delete_request: dict[str, Any] = {"Objects": [{"Key": key} for key in owned_keys]}
                         await client.delete_objects(
                             Bucket=self.config.bucket,
-                            Delete=delete_request,
+                            Delete={"Objects": [{"Key": key} for key in owned_keys]},
                         )
 
                 logger.info(f"Deleted all files with prefix '{prefix}' from S3 bucket {self.config.bucket}")

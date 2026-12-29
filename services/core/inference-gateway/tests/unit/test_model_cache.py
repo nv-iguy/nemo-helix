@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from fastapi import HTTPException
 from nemo_helix_plugin.inference_middleware import BackendFormat
-from nemo_helix_plugin.models.types import ServedModelMapping
+from nemo_helix_plugin.models.types import ModelMetadata, ModelReasoning, ServedModelMapping
 from nhx.core.inference_gateway.api import model_cache as model_cache_module
 from nhx.core.inference_gateway.api.backend_format import resolve_backend_format
 from nhx.core.inference_gateway.api.middleware_registry import MiddlewareRegistry
@@ -83,6 +83,7 @@ def _model_entity(
     spec: object | None = None,
     finetuning_type: str | None = None,
     backend_format: object | None = "ANTHROPIC_MESSAGES",
+    metadata: ModelMetadata | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         workspace=workspace,
@@ -90,6 +91,7 @@ def _model_entity(
         spec=spec,
         finetuning_type=finetuning_type,
         backend_format=backend_format,
+        metadata=metadata,
     )
 
 
@@ -160,72 +162,33 @@ async def test_refresh_model_cache_task(mocker, model_cache: ModelCache, mock_cl
 
 
 @pytest.mark.asyncio
-async def test_refresh_model_cache_task_max_consecutive_failures(mocker, model_cache: ModelCache, mock_client):
-    """Test that refresh_model_cache_task raises an exception after max_consecutive_failures."""
-    mock_logger = Mock()
-    mocker.patch.object(model_cache_module, "logger", mock_logger)
-
-    # Mock sleep to return immediately
-    mock_pause = AsyncMock(return_value=None)
+async def test_refresh_model_cache_task_recovers_after_long_outage(mocker, model_cache: ModelCache, mock_client):
+    """The task outlives any number of failures, backs off up to the cap, and resets after a success."""
+    failures = 12
+    mock_pause = AsyncMock(side_effect=[None] * (failures + 1) + [Exception("Break loop")])
     mocker.patch.object(model_cache_module, "_async_pause", mock_pause)
+    mock_getter = AsyncMock(side_effect=[Exception("API Error")] * failures + [await async_new_model_providers()])
 
-    # Create a getter that always fails
-    mock_getter = AsyncMock(side_effect=Exception("API Error"))
+    with pytest.raises(Exception, match="Break loop"):
+        await refresh_model_cache_task(model_cache, mock_getter, client=mock_client, sleep_duration_s=3)
 
-    # Test with max_consecutive_failures=3 for faster testing
-    with pytest.raises(ModelProviderRefreshError) as exc_info:
-        await refresh_model_cache_task(
-            model_cache, mock_getter, client=mock_client, sleep_duration_s=0, max_consecutive_failures=3
-        )
-
-    # Verify the error message mentions consecutive failures
-    assert "failed 3 consecutive times" in str(exc_info.value)
-    assert "persistently unavailable" in str(exc_info.value)
-
-    # Verify we logged errors - note that each failure logs twice:
-    # once in refresh_model_cache and once in refresh_model_cache_task
-    assert mock_logger.exception.call_count == 6  # 3 failures * 2 logs per failure
-    assert mock_logger.error.call_count == 1
+    assert model_cache.get_from_provider("default", "new")
+    delays = [call.args[0] for call in mock_pause.call_args_list]
+    assert delays == [3, 6, 12, 24] + [30] * 9 + [3]
 
 
 @pytest.mark.asyncio
-async def test_refresh_model_cache_task_failure_counter_resets(mocker, model_cache: ModelCache, mock_client):
-    """Test that the failure counter resets after a successful refresh."""
-    mock_logger = Mock()
-    mocker.patch.object(model_cache_module, "logger", mock_logger)
-
-    # Mock sleep - we'll let it run 6 times before breaking
-    mock_pause = AsyncMock(side_effect=[None, None, None, None, None, None, Exception("Break loop")])
+async def test_refresh_model_cache_task_backoff_never_shortens_interval(mocker, model_cache: ModelCache, mock_client):
+    """An interval above the retry cap is kept while refreshes fail."""
+    mock_pause = AsyncMock(side_effect=[None, None, Exception("Break loop")])
     mocker.patch.object(model_cache_module, "_async_pause", mock_pause)
 
-    # Create a getter that fails twice, succeeds once, fails twice again, then succeeds
-    # This ensures we never hit max_consecutive_failures because success resets the counter
-    mock_getter = AsyncMock(
-        side_effect=[
-            Exception("API Error 1"),
-            Exception("API Error 2"),
-            await async_new_model_providers(),  # Success - resets counter
-            Exception("API Error 3"),
-            Exception("API Error 4"),
-            await async_new_model_providers(),  # Success - resets counter again
-        ]
-    )
-
-    # Test with max_consecutive_failures=3, but we never hit it because of successes
     with pytest.raises(Exception, match="Break loop"):
         await refresh_model_cache_task(
-            model_cache, mock_getter, client=mock_client, sleep_duration_s=0, max_consecutive_failures=3
+            model_cache, AsyncMock(side_effect=Exception("API Error")), client=mock_client, sleep_duration_s=120
         )
 
-    # Should have completed without hitting max_consecutive_failures
-    # We should see 4 error logs (2 failures + 2 failures), but each failure logs twice:
-    # once in refresh_model_cache and once in refresh_model_cache_task
-    assert mock_logger.exception.call_count == 8  # 4 failures * 2 logs per failure
-    # The logger.error call happens only when we hit max_consecutive_failures, which shouldn't happen
-    assert mock_logger.error.call_count == 0
-
-    # Verify the cache was updated with the successful refreshes
-    assert model_cache.get_from_provider("default", "new")
+    assert [call.args[0] for call in mock_pause.call_args_list] == [120, 120, 120]
 
 
 def test_get_from_model_entity(model_cache: ModelCache):
@@ -393,6 +356,44 @@ def test_rebuild_model_entity_map_lora_entity_id():
     assert entity_info.name == "base&adapters/ws/adder"
     assert len(entity_info.model_providers) == 1
     assert entity_info.model_providers[0][0] == "adapter-backend-id"
+
+
+def test_metadata_for_a_lora_route_falls_back_to_its_base_model():
+    cache = ModelCache()
+    base_metadata = ModelMetadata(reasoning=ModelReasoning(thinking_toggle="enable_thinking"))
+    cache.model_entity_info_map = {
+        ("ws", "base"): ModelEntityInfo(workspace="ws", name="base", metadata=base_metadata),
+        ("ws", "base&adapters/ws/adder"): ModelEntityInfo(workspace="ws", name="base&adapters/ws/adder"),
+        ("ws", "other"): ModelEntityInfo(workspace="ws", name="other"),
+    }
+
+    assert cache.metadata_for(cache.model_entity_info_map[("ws", "base&adapters/ws/adder")]) == base_metadata
+    assert cache.metadata_for(cache.model_entity_info_map[("ws", "other")]) is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_model_cache_clears_metadata_when_the_models_list_omits_it(mock_client):
+    cache = ModelCache()
+    stored = ModelMetadata(reasoning=ModelReasoning(thinking_toggle="enable_thinking"))
+    listed_without_metadata = _model_entity()
+    listed_without_metadata.model_fields_set = {"workspace", "name", "backend_format"}
+
+    await refresh_model_cache(
+        cache,
+        _model_provider_getter_for(),
+        client=mock_client,
+        model_entity_getter=_model_entity_getter_for(_model_entity(metadata=stored)),
+    )
+    await refresh_model_cache(
+        cache,
+        _model_provider_getter_for(),
+        client=mock_client,
+        model_entity_getter=_model_entity_getter_for(listed_without_metadata),
+    )
+
+    entity_info = cache.get_from_model_entity("test-ns", "claude-sonnet")
+    assert entity_info is not None
+    assert entity_info.metadata is None
 
 
 def test_rebuild_model_entity_map_lora_cross_workspace():
@@ -598,6 +599,7 @@ async def test_refresh_model_cache_preserves_omitted_model_entity_metadata_field
         spec=updated_spec,
         finetuning_type=None,
         backend_format=None,
+        metadata=None,
         model_fields_set={"workspace", "name", "spec"},
     )
 

@@ -334,13 +334,41 @@ describe('CreateInferenceProviderSidePanel', () => {
       const panel = await screen.findByTestId('nv-side-panel-content');
 
       await user.click(within(panel).getByRole('combobox', { name: /api key secret/i }));
-      await user.click(await screen.findByRole('menuitem', { name: 'New Secret' }));
+      await user.click(await screen.findByRole('option', { name: 'New Secret' }));
 
       await waitFor(() => {
         const modal = screen.getByTestId('nv-modal-content');
         expect(modal).toHaveAttribute('data-state', 'open');
         expect(within(modal).getByRole('heading', { name: 'Create Secret' })).toBeInTheDocument();
       });
+    });
+
+    it('prefills the secret name and description, then selects the created secret', async () => {
+      const user = userEvent.setup();
+      render(<CreateInferenceProviderSidePanel {...defaultProps} defaultPreset="build" />);
+      const panel = await screen.findByTestId('nv-side-panel-content');
+
+      await user.click(within(panel).getByRole('combobox', { name: /api key secret/i }));
+      await user.click(await screen.findByRole('option', { name: 'New Secret' }));
+
+      const modal = await screen.findByTestId('nv-modal-content');
+      const name = within(modal).getByRole('textbox', { name: 'Name' });
+      const description = within(modal).getByRole('textbox', { name: 'Description (optional)' });
+      expect(name).toHaveValue('build-api-key');
+      expect(description.tagName).toBe('INPUT');
+      expect(description).toHaveValue(
+        `Created on ${new Date().toLocaleDateString(undefined, { dateStyle: 'medium' })}`
+      );
+
+      // Default MSW handler responds with a secret named `test-secret`.
+      await user.type(within(modal).getByLabelText('Value', { selector: 'input' }), 'sk-123');
+      await user.click(within(modal).getByRole('button', { name: 'Create' }));
+
+      await waitFor(() =>
+        expect(within(panel).getByRole('combobox', { name: /api key secret/i })).toHaveTextContent(
+          'test-secret'
+        )
+      );
     });
   });
 

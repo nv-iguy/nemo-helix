@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { TextInputSpinner } from '@nemo/common/src/components/form/TextInputSpinner';
 import { Close } from '@nemo/icons/icons';
 import { useModelsListModels as useListModels } from '@nemo/sdk/generated/platform/models';
 import {
@@ -26,6 +25,9 @@ export const SearchBaseModels = ({ workspace, selectedModels, setSelectedModels 
   const [filter, setFilter] = useState<string>('');
 
   const [debouncedBaseModelSearch] = useDebounce(filter, 400);
+
+  // The query lags the input by the debounce, so count that gap as loading too.
+  const isSearchPending = !!filter && filter !== debouncedBaseModelSearch;
 
   const handleChange = (value: string) => setSelectedModels([...selectedModels, value]);
 
@@ -68,17 +70,18 @@ export const SearchBaseModels = ({ workspace, selectedModels, setSelectedModels 
         onInputValueChange={setFilter}
         onValueChange={(value) => {
           setFilter('');
-          if (typeof value === 'string') handleChange(value);
+          if (typeof value === 'string') {
+            handleChange(value);
+          }
         }}
       >
-        <ComboboxTrigger
-          placeholder="Search base models..."
-          slotEnd={isFetching && <TextInputSpinner />}
-        />
+        <ComboboxTrigger placeholder="Search base models..." />
         <ComboboxContent>
           <ComboboxListbox
+            loading={isFetching || isSearchPending}
+            slotLoading="Searching base models…"
             emptyStateMessage={
-              !debouncedBaseModelSearch
+              !filter
                 ? 'Start typing to search...'
                 : selectedModels.length > 0 && foundModels.length === 0
                   ? 'All available models are already selected'

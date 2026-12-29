@@ -37,6 +37,7 @@ dependencies = [
     # attribute 'strip'` from `BoolParamType.str_to_bool`, breaking commands
     # like `nemo services run`. Drop the upper bound once typer ships a fix.
     "typer>=0.20.0,<0.26",
+    "uvicorn>=0.32.1",
 ]
 license = "Apache-2.0"
 
@@ -77,6 +78,7 @@ nhx-evals-sdk = [
   "pandas>=1.5.3",
   "openai>=1.61.0",
   "httpx>=0.27.0,<1",
+  "psutil>=5.9.0",
   "sacrebleu>=2.5.1",
   "rouge_score==0.1.2",
   "ragas==0.4.3",

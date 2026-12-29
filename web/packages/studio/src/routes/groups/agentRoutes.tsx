@@ -6,38 +6,43 @@ import { ENTITY_ICONS } from '@nemo/common/src/constants/entityIcons';
 import { AGENT_OPTIMIZATIONS_ENABLED, MONITOR_ENABLED } from '@studio/constants/environment';
 import { ROUTES } from '@studio/constants/routes';
 import { iconColorClass } from '@studio/routes/constants';
-import { getAgentMonitorRoute } from '@studio/routes/utils';
-import { lazy } from 'react';
+import { lazyRoute } from '@studio/routes/lazyRoute';
+import { gateIntakeRoutes, getAgentMonitorRoute } from '@studio/routes/utils';
 import type { RouteObject } from 'react-router';
 
-const AgentsListRoute = lazy(() =>
+const AgentsListRoute = lazyRoute(() =>
   import('@studio/routes/agents/AgentsListRoute').then((m) => ({
     default: m.AgentsListRoute,
   }))
 );
-const AgentDetailRoute = lazy(() =>
+const AgentDetailRoute = lazyRoute(() =>
   import('@studio/routes/agents/AgentDetailRoute').then((m) => ({
     default: m.AgentDetailRoute,
   }))
 );
-const AgentEvaluationNewRoute = lazy(() =>
+const AgentSessionDetailRoute = lazyRoute(() =>
+  import('@studio/routes/agents/AgentSessionDetailRoute').then((m) => ({
+    default: m.AgentSessionDetailRoute,
+  }))
+);
+const AgentEvaluationNewRoute = lazyRoute(() =>
   import('@studio/routes/agents/AgentEvaluationNewRoute').then((m) => ({
     default: m.AgentEvaluationNewRoute,
   }))
 );
-const AgentMonitorRoute = lazy(() =>
+const AgentMonitorRoute = lazyRoute(() =>
   import('@studio/routes/agents/AgentMonitorRoute').then((m) => ({
     default: m.AgentMonitorRoute,
   }))
 );
-const AgentEvaluationDetailRoute = lazy(() =>
+const AgentEvaluationDetailRoute = lazyRoute(() =>
   import('@studio/routes/agents/AgentEvaluationsRoute').then((m) => ({
     default: m.AgentEvaluationDetailRoute,
   }))
 );
 const AgentOptimizationDetailRoute =
   AGENT_OPTIMIZATIONS_ENABLED &&
-  lazy(() =>
+  lazyRoute(() =>
     import('@studio/routes/agents/AgentOptimizationDetailRoute/index').then((m) => ({
       default: m.AgentOptimizationDetailRoute,
     }))
@@ -82,7 +87,15 @@ export const agentRoutes: RouteObject[] = [
     element: <AgentDetailRoute />,
     errorElement: <RouteErrorPanel title="Agent details" />,
   },
+  ...gateIntakeRoutes({
+    path: ROUTES.workspace.agentSession,
+    element: <AgentSessionDetailRoute />,
+    errorElement: <RouteErrorPanel title="Agent session" />,
+  }),
 ];
+
+/** WorkspaceSideNav builds the Agents row itself, so it takes the page's preload from here. */
+export const preloadAgentsListPage = AgentsListRoute.preload;
 
 const NavIcon = ENTITY_ICONS.agentMonitorRuns;
 
@@ -94,6 +107,7 @@ export const getAgentSideNavItems = (workspace: string) =>
           slotIcon: <NavIcon className={iconColorClass} />,
           slotLabel: 'Monitor',
           href: getAgentMonitorRoute(workspace),
+          prefetch: AgentMonitorRoute.preload,
         },
       ]
     : [];

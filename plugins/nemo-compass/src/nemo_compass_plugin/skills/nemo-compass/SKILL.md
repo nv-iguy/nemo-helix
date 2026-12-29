@@ -10,18 +10,6 @@ description: >-
   titled Insight carrying the trace IDs that evidence the problem. Answers why
   an agent keeps failing, where it gets things wrong, and the recurring
   problems hiding in production traces.
-triggers:
-  - nemo-compass
-  - analyze my agent's traces
-  - why my agent keeps failing
-  - generate insights for my agent
-  - find recurring failure patterns
-  - run Compass
-  - my agent keeps getting things wrong
-not-for:
-  - nemo-intake (use to instrument an agent, ingest telemetry, or query raw spans; this skill interprets telemetry that already landed)
-  - nemo-experiments-upload (use to upload traces and evaluation results into Intake; this skill reads them back out)
-  - nemo-evals (use to author evaluations and metrics; this skill analyzes production behavior)
 compatibility: >-
   nemo-helix >= 0.1.0; requires the Compass plugin, a reachable platform
   with Intake telemetry for the target agent, and a model the platform can call
@@ -29,7 +17,7 @@ compatibility: >-
 maturity: beta
 license: Apache-2.0
 user-invocable: true
-allowed-tools: Bash, Read
+allowed-tools: Bash Read
 metadata:
   author: NeMo Helix Team <nemo-helix@nvidia.com>
 ---
@@ -62,7 +50,8 @@ If it is null, create one; it is named `compass-analyst` unless you pass
 nemo agents create compass.analyst --workspace "<workspace>"
 ```
 
-The commands below use `compass-analyst`; substitute the name you found.
+`nemo compass analyze` finds the Compass agent by type, so its name does not
+matter.
 
 An Ethos is optional. It gives Compass the agent's intent, constraints, and
 success criteria. Code and traces don't contain that context. Without it,
@@ -101,18 +90,17 @@ worth more than ten vague ones, so a run that files nothing is a valid outcome.
 Replace the quoted placeholders below with the target agent and workspace.
 
 ```bash
-nemo agents execute --agent compass-analyst --workspace "<workspace>" \
-  --spec '{"context": {"agent": "<agent-name>"}}'
+nemo compass analyze "<agent-name>" --workspace "<workspace>"
 nemo jobs watch "<job-name>" --workspace "<workspace>"
 ```
 
-`execute` prints the created job; pass its `name` to `nemo jobs watch`. Add
-`"since"` (an ISO-8601 lower time bound) or `"evaluation_id"` (to select an
-evaluation) to the context. Expect several minutes. `nemo jobs watch` exits
-non-zero unless the job completes successfully.
+`analyze` prints the created job and returns without waiting; pass its `name`
+to `nemo jobs watch`. Add `--since` (an ISO-8601 lower time bound) or
+`--evaluation-id` (to select an evaluation). Expect several minutes.
+`nemo jobs watch` exits non-zero unless the job completes successfully.
 
 The CLI fills in the configured default and fast models. Run `nemo setup` if
-they are missing, or set `"default_model"` and `"fast_model"` in the context.
+they are missing, or pass `--default-model` and `--fast-model`.
 
 ## Where Insights are stored
 

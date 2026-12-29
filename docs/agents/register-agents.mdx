@@ -82,21 +82,55 @@ agents.register(name="calculator-agent", config=config, config_format=config["co
 
 Open **Agents**, select **Register Agent**, and choose one of:
 
-- **Register with code upload**: drop the folder that contains `agent.yaml`.
-- **Register from GitHub**: enter `github.com/owner/repo`, optionally with `@branch` and
-  `#sub/directory`. Studio reads the files from GitHub on demand. Select an access-token secret
-  for a private repository.
+- **Register with code upload**: drop the folder that contains the agent config, or select the
+  config file alone with **Choose files instead**. The config can have any name: Studio uses
+  `agent.yaml` when present, and otherwise the top-level YAML file that sets
+  `config_format: nemo-agents-spec-v1`. Files upload under their own names.
+- **Register from Git**: enter a repository, optionally with `@branch` and `#sub/directory`.
+  - **GitHub**: enter `github.com/owner/repo` and select an **Access token secret** for a private
+    repository. GitHub URLs, including `git@github.com:owner/repo.git`, always use the access
+    token, not an SSH key.
+  - **Other Git hosts**: enter an SSH remote such as `git@host:org/repo.git`. Studio shows the
+    host's key fingerprint. Compare it with the one your Git host publishes before you trust the
+    host, then select an **SSH private key** secret. An administrator must first add
+    `ssh://host[:port]` to the files service's allowed external hosts
+    (`files.allowed_external_hosts`).
+  - **Finding the config**: Studio reads the files on demand and picks the config by the same rule
+    as an upload. When that directory has no config, Studio lists the directories below it that
+    do, so you can choose one. While looking, Studio skips hidden directories such as `.github`
+    and dependency directories such as `node_modules`, and reads at most 8 YAML files. If your
+    directory isn't listed, add it to the URL with `#sub/directory`.
+
+  See [Register an Agent](/documentation/studio/agents#register-an-agent) for details.
 
 </Tab>
 
 </Tabs>
 
 The CLI validates the config, replaces `${NEMO_DEFAULT_MODEL}` with the default model from
-`nemo setup`, creates the agent, and uploads the text files in the config's directory (skills,
+`nemo setup` (change it with `nemo config set --default-model <workspace/name>`), creates the agent, and uploads the text files in the config's directory (skills,
 prompts, MCP server scripts) to the `<name>-ethos` fileset, up to 500 files and 900 KB.
 Deployments and evaluations stage that fileset beside `agent.yaml`, so relative paths keep
 working. The Python SDK registers the config only; use the CLI or Studio when the agent has other
 files.
+
+### Exclude Local Files
+
+For Fabric agents, `register` and `redeploy` skip these files and directories by default.
+
+- Files named `.env`
+- `.fabric/` run records in the workspace and artifacts directories, including `artifacts/pi/.fabric/`
+- `.nemo-deepagents/`, `conversation_history/`, and `large_tool_results/` at the workspace root, regardless of harness
+
+The CLI reads Git-style rules only from the `.helixignore` beside `agent.yaml`.
+Add your local Relay trace directory here if you want to skip it. Use `!` to include a file, even one excluded by default.
+
+```text
+/data/*
+!/data/product-catalog.csv
+```
+
+The CLI warns and skips non-UTF-8 files. Any symlink stops the upload, even in an ignored directory.
 
 ### Default Model
 
@@ -110,22 +144,47 @@ stores an explicit model:
   `studio.default_model`, which defaults to `NEMO_DEFAULT_MODEL` in the platform's environment.
   `nemo services run` sets that variable from your `nemo setup` default when it isn't already set.
   You can choose any other model in the workspace. For a code upload the picker appears once the
-  folder is selected. For a GitHub import it appears with the repository when a default is set;
-  without one, it appears after the first **Register** attempt reads `agent.yaml`.
+  folder is selected. For a GitHub import it appears with the repository when a default is set.
+  Without one, it appears once Studio reads the agent config: after the first **Register**
+  attempt, or, when the repository root has no config, after you choose a directory and select
+  **Register** again.
 
 The API rejects a `nemo-agents-spec-v1` config that still holds the placeholder, because nothing
 fills it in at deploy time.
 
-Config files must contain a YAML mapping; `{}` is accepted as an empty config.
-API and SDK registration use `config.config_format` when the outer `config_format`
-is omitted. If both are supplied, they must match. Nonempty configs without a
-format retain the legacy `nat-workflow-v1` default.
+### Choosing a config format
+
+The CLI, API, and Python SDK default to Fabric (`nemo-agents-spec-v1`) for new
+registrations, including empty configs. The CLI reads `config_format` from the
+YAML file. The API and SDK use `config.config_format` when the outer
+`config_format` is omitted. If you specify both, they must match.
+Local `nemo agents run`, `invoke --agent-config`, and `package` use the same
+Fabric default. Keep the tag in `agent.yaml` for Studio uploads.
+
+Existing NeMo Agent Toolkit (NAT) agents keep their workflows. Pass
+`--config-format nat-workflow-v1` when registering, redeploying, running,
+invoking locally, or packaging a raw NAT workflow. This keeps the file usable
+with NAT's own CLI.
+
+```bash
+nemo agents register --name react-agent --config-format nat-workflow-v1 \
+  --agent-config plugins/nemo-agents/examples/react-agent/react-agent.yml
+```
+
+For the API or SDK, set the registration's `config_format` to `nat-workflow-v1`.
+An untagged NAT workflow now fails Fabric validation. Changing the tag alone
+cannot convert a NAT workflow to Fabric.
+
+`nemo agents evaluate` is deprecated. For a Fabric agent, use
+[`nemo evals agent-evaluate` with a registered agent](/documentation/evaluate-models/agent-eval/fabric-runner#evaluate-an-agent-registered-on-the-platform).
+The Evaluator runs the registered definition afresh. It requires an AgentEval
+spec with tasks and a target, and cannot consume a NAT evaluation YAML file.
 
 ### `agent.yaml` Reference
 
 | Field | Purpose |
 |---|---|
-| `config_format` | Always `nemo-agents-spec-v1`. |
+| `config_format` | `nemo-agents-spec-v1` for Fabric. This is the registration default. |
 | `name`, `description` | Agent metadata. |
 | `helix_registration` | Optional fields of the Agent itself rather than harness config: `reference` (see [Register with References](#register-with-references)), and `context_schema`, `default_input`, and `post_run_actions` (see [Declare How an Agent Runs](/documentation/agents/execute-agents-as-jobs#declare-how-an-agent-runs)). `nemo agents register` sends them as the agent's own fields; they are not stored in its config or passed to the harness. |
 | `default_harness`, `harnesses` | The harness that runs the agent. Each entry sets a `kind` (`deepagents`, `claude`, `codex`, `hermes`, `nooa-bench-agent`, `remote-agent`), plus optional `settings` and a harness-specific `model`. |
@@ -143,13 +202,6 @@ format retain the legacy `nat-workflow-v1` default.
 
 See the [examples directory](https://github.com/NVIDIA-NeMo/nemo-helix/tree/main/plugins/nemo-agents/examples/nemo-agent-config)
 for a config per harness.
-
-<Note>
-`nemo agents register` also accepts legacy NeMo Agent Toolkit (NAT) workflow configs
-(`config_format: nat-workflow-v1`, the default for nonempty configs when `config_format` is omitted). Use
-`nemo-agents-spec-v1` for new agents; registered-agent evaluation targets and the optimization
-strategies require it.
-</Note>
 
 For the built-in Mini-SWE-Agent 2.x harness, install `nemo-helix[nemo-agents-plugin-mini-swe-agent]`
 or, from a source checkout, `nemo-agents-plugin[mini-swe-agent]`. The public

@@ -4,14 +4,14 @@
 """Configuration for the Files service."""
 
 from functools import cache
+from typing import Literal
 from urllib.parse import urlparse
 
 from nhx.common.config import (
     create_service_config_class,
     get_service_config,
 )
-from nhx.core.files.app.backends.factory import StorageConfigField
-from nhx.core.files.app.backends.local import LocalStorageConfig
+from nhx.common.files.storage_config import LocalStorageConfig, S3StorageConfig
 from pydantic import Field, model_validator
 
 
@@ -23,8 +23,22 @@ class FilesConfig(create_service_config_class("files")):  # type: ignore
     Environment variables use the NHX_FILES_ prefix.
     """
 
-    default_storage_config: StorageConfigField = Field(
-        default_factory=lambda: LocalStorageConfig(path="/data/files_storage")
+    default_storage_config: LocalStorageConfig | S3StorageConfig = Field(
+        default_factory=lambda: LocalStorageConfig(path="/data/files_storage"),
+        discriminator="type",
+        description="Writable storage for new filesets and the external file cache. Use local or S3 storage.",
+    )
+
+    retained_bytes_mode: Literal["off", "aggregate", "per-job"] = Field(
+        default="off",
+        description="Retained Files byte telemetry for local or S3 storage. "
+        "Use 'off' to disable the inventory, 'aggregate' for total bytes and inventory freshness gauges, "
+        "or 'per-job' to also emit Job snapshots when OTLP log export is enabled.",
+    )
+    retained_bytes_refresh_seconds: int = Field(
+        default=60,
+        ge=1,
+        description="Seconds to wait after each retained-byte inventory scan finishes before starting the next.",
     )
 
     allowed_external_hosts: str = Field(

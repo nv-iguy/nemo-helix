@@ -240,6 +240,13 @@ class MoEConfig(BaseModel):
     num_expert_layers: int = Field(description="Number of layers with MoE")
     expert_ffn_size: int | None = Field(default=None, description="FFN size for experts (if different from main FFN)")
     num_shared_experts: int = Field(default=0, description="Number of shared experts (replicated, not sharded by EP)")
+    shared_expert_ffn_size: int | None = Field(
+        default=None, description="FFN size for shared experts (if different from expert_ffn_size)"
+    )
+    expert_latent_size: int | None = Field(
+        default=None,
+        description="Width the routed experts run in when narrower than hidden_size (latent MoE).",
+    )
 
 
 class MambaConfig(BaseModel):
@@ -303,6 +310,55 @@ class ModelModality(StrEnum):
     PDF = "pdf"
 
 
+class ReasoningBudget(BaseModel):
+    """A request field that caps how many tokens a model spends reasoning."""
+
+    field: str = Field(description="Request field that carries the budget, such as `reasoning_budget`.")
+    minimum: int | None = Field(default=None, description="Smallest accepted budget.")
+    maximum: int | None = Field(default=None, description="Largest accepted budget.")
+    in_chat_template: bool | None = Field(
+        default=None, description="Whether the field goes under `chat_template_kwargs` instead of the request body."
+    )
+
+
+class SystemPromptSwitch(BaseModel):
+    """System-prompt text that turns a model's reasoning on or off."""
+
+    on: str = Field(description="Text that turns reasoning on, such as `/think`.")
+    off: str = Field(description="Text that turns reasoning off, such as `/no_think`.")
+
+
+class ModelReasoning(BaseModel):
+    """How a model's reasoning is controlled through its OpenAI-compatible chat completions API."""
+
+    effort_levels: list[str] = Field(
+        default_factory=list, description="Values the model accepts in the top-level `reasoning_effort` field."
+    )
+    thinking_toggle: str | None = Field(
+        default=None, description="Key under `chat_template_kwargs` that turns reasoning on or off."
+    )
+    effort_flags: dict[str, str | None] = Field(
+        default_factory=dict,
+        description=(
+            "Reasoning efforts selected through `chat_template_kwargs` flags, keyed by effort. A null flag means "
+            'the effort is the model\'s default when reasoning is on, such as `{"low": "low_effort", "high": null}`.'
+        ),
+        json_schema_extra={"additionalProperties": {"type": "string", "nullable": True}},
+    )
+    system_prompt_switch: SystemPromptSwitch | None = Field(
+        default=None, description="System-prompt text that turns reasoning on or off, for models without a toggle."
+    )
+    budget: ReasoningBudget | None = Field(default=None, description="Request field that caps reasoning tokens.")
+    always_on: bool | None = Field(default=None, description="Whether the model reasons on every request.")
+    upstream_validates: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the provider rejects reasoning values it does not support. When true, values outside "
+            "`effort_levels` are passed through instead of dropped."
+        ),
+    )
+
+
 class ModelMetadata(BaseModel):
     """Descriptive details about a model, gathered from the services that serve it."""
 
@@ -318,12 +374,12 @@ class ModelMetadata(BaseModel):
     parameter_count: int | None = Field(default=None, ge=0, description="Total number of model parameters.")
     context_length: int | None = Field(default=None, ge=0, description="Maximum context window, in tokens.")
     max_output_tokens: int | None = Field(default=None, ge=0, description="Maximum tokens in a single response.")
+    reasoning: ModelReasoning | None = Field(
+        default=None, description="How the model's reasoning is controlled, when the source describes it."
+    )
     sources: list[str] = Field(
         default_factory=list,
-        description=(
-            "Metadata sources that contributed these values. Empty means the metadata was set by hand, "
-            "and automatic enrichment leaves it unchanged."
-        ),
+        description="Metadata sources that contributed these values.",
     )
     refreshed_at: AwareDatetime | None = Field(default=None, description="When the metadata was last fetched.")
 
@@ -399,6 +455,12 @@ class ModelSpec(BaseModel):
         default=None,
         description="Side length, in pixels, of one image token. Read from the checkpoint vision config as "
         "patch_size times the spatial merge. None when the checkpoint does not declare a patch size.",
+    )
+    vision_processor_keys: list[str] | None = Field(
+        default=None,
+        description="Keys in the image processor's config file (processor_config.json or preprocessor_config.json). "
+        "A job's processor_arguments are checked against these. None for a text checkpoint, a checkpoint "
+        "without a processor config, or a spec registered before this field.",
     )
     has_audio_tower: bool = Field(
         default=False,
@@ -1188,6 +1250,13 @@ class CreateAdapterRequest(CreateModelAdapterRequest):
         if v is not None and not is_valid_model_ref(v):
             raise ValueError(MODEL_REF_PATTERN_DESCRIPTION)
         return v
+
+
+class UpdateModelMetadataRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_db_version: int = Field(ge=0)
+    metadata: ModelMetadata
 
 
 class UpdateModelEntityRequest(BaseModel):

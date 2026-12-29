@@ -30,26 +30,26 @@ import {
   secretsRoutes,
   settingsRoutes,
 } from '@studio/routes/groups';
+import { lazyRoute } from '@studio/routes/lazyRoute';
 import { PageLayout } from '@studio/routes/PageLayout';
 import { RootLayout } from '@studio/routes/RootLayout';
 import { RootRedirect } from '@studio/routes/RootRedirect';
-import { lazy } from 'react';
 import type { RouteObject } from 'react-router';
 
-const NoMatchRoute = lazy(() =>
+const NoMatchRoute = lazyRoute(() =>
   import('@studio/routes/NoMatchRoute').then((module) => ({ default: module.NoMatchRoute }))
 );
-const AuthSuccessRoute = lazy(() =>
+const AuthSuccessRoute = lazyRoute(() =>
   import('@studio/routes/AuthSuccessRoute').then((m) => ({
     default: m.AuthSuccessRoute,
   }))
 );
-const WorkspaceIndexRoute = lazy(() =>
+const WorkspaceIndexRoute = lazyRoute(() =>
   import('@studio/routes/WorkspaceIndexRoute').then((module) => ({
     default: module.WorkspaceIndexRoute,
   }))
 );
-const WorkspaceSideNav = lazy(() =>
+const WorkspaceSideNav = lazyRoute(() =>
   import('@studio/routes/WorkspaceLayout/WorkspaceSideNav').then((module) => ({
     default: module.WorkspaceSideNav,
   }))
@@ -79,6 +79,15 @@ export const routes: RouteObject[] = [
             path: '/workspaces',
             element: <RootRedirect />,
           },
+        ],
+      },
+      {
+        element: (
+          <PluginProvider>
+            <PageLayout sideNav={(collapsed) => <WorkspaceSideNav collapsed={collapsed} />} />
+          </PluginProvider>
+        ),
+        children: [
           {
             path: '*',
             element: <NoMatchRoute />,
@@ -130,11 +139,11 @@ export const routes: RouteObject[] = [
               ...memberRoutes,
             ],
           },
+          {
+            path: '*',
+            element: <NoMatchRoute />,
+          },
         ],
-      },
-      {
-        path: '*',
-        element: <NoMatchRoute />,
       },
     ],
   },

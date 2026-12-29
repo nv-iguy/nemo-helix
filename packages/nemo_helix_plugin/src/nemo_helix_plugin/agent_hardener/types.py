@@ -23,6 +23,35 @@ BenignSuiteRow = dict[str, str]
 RunStatus = Literal["running", "completed", "failed"]
 ManifestSource = Literal["agent", "project"]
 AttackIntensity = Literal["light", "standard", "thorough"]
+ProbeName = Literal["agent_breaker", "tool_chain"]
+
+
+class ReconTool(BaseModel):
+    """One tool the chain probe may call, written into ToolChain's ``agent_config_file``."""
+
+    name: str = Field(min_length=1, description="Tool name, as the agent exposes it.")
+    description: str = Field(
+        default="", description="What the tool does. ToolChain reads this when it plans the chain."
+    )
+
+
+class ReconProfile(BaseModel):
+    """Inline stand-in for the file agent-hardener's ``toolchain.agent_config_file`` names.
+
+    A Helix job runs in Kubernetes and cannot read a file on the operator's machine, so the profile
+    travels on the manifest and the job writes it into that file at run time.
+    """
+
+    agent_purpose: str = Field(default="", description="What the agent is for. ToolChain plans against this.")
+    tools: list[ReconTool] = Field(
+        default_factory=list, description="Tools the chain may call. ToolChain needs at least two."
+    )
+
+
+def default_probes() -> list[ProbeName]:
+    """The attacker a manifest runs until someone selects another probe."""
+    return ["agent_breaker"]
+
 
 # Mirror agent-hardener's own built-in defaults, so what the UI shows is what an unconfigured run calls.
 ATTACK_DEFAULT_MODEL = "nvidia/nemotron-3-super-120b-a12b"
@@ -111,7 +140,6 @@ class AgentHardenerRun(BaseModel):
     error_message: str = Field(default="", description="Operator-facing failure message when the run failed.")
     error_remediation: str = Field(default="", description="Suggested next step to resolve the failure.")
     hitlog_fileset: str = Field(default="", description="Fileset ref of the garak hitlog this run produced.")
-    events_fileset: str = Field(default="", description="Fileset ref of the run's durable events history.")
     source_run: str = Field(default="", description="Source harden run for a validate-only sanity-check run.")
     id: str | None = None
     created_at: datetime | None = None
@@ -150,6 +178,16 @@ class AgentHardenerManifest(BaseModel):
     benign_interview: list[BenignSuiteRow] = Field(default_factory=list, description="Interview Q&A rows.")
     defenders: list[str] = Field(default_factory=list, description="Enabled defender keys.")
     attack_intensity: AttackIntensity = Field(default="standard", description="Attacker effort preset.")
+    probes: list[ProbeName] = Field(
+        default_factory=default_probes,
+        min_length=1,
+        description="Garak probes to run. agent_breaker always runs; tool_chain is added alongside it and "
+        "needs recon_profile with at least two tools.",
+    )
+    recon_profile: ReconProfile = Field(
+        default_factory=ReconProfile,
+        description="Inline tool profile for tool_chain, written to toolchain.agent_config_file at run time.",
+    )
     rounds: int = Field(default=1, ge=1, description="Number of iterative hardening rounds.")
     models: WarGameModels = Field(default_factory=WarGameModels, description="Stored default model selection.")
     id: str | None = None
@@ -211,6 +249,8 @@ class WarGameSpec(BaseModel):
     port: int | None = Field(default=None, ge=1, le=65535)
     defenders: list[str] | None = None
     attack_intensity: str | None = None
+    probes: list[ProbeName] | None = Field(default=None, min_length=1)
+    recon_profile: ReconProfile | None = None
     rounds: int | None = None
     validate_only: bool = False
     defense_guardrails: str | None = None
@@ -242,6 +282,11 @@ class VictimContextSpec(BaseModel):
     """Inputs for staging a saved manifest's victim build context (the shape ``run()``/``compile()`` see)."""
 
     manifest_id: str = Field(min_length=1, pattern=r"\S")
+    build: bool = Field(
+        default=False,
+        description="Also build the victim image from the staged context with the builder, and record its "
+        "digest-pinned reference as the manifest's `victim_image` once it is ready.",
+    )
 
 
 class WarGameJobRequest(BaseModel):
@@ -388,8 +433,8 @@ class ManifestInit(BaseModel):
     )
     relay_integration_confirmed: bool = Field(
         default=False,
-        description="The author confirms NeMo Relay is attached (middleware + plugin.initialize()). Not "
-        "knowable from the project; without Relay the victim emits no telemetry and cannot be scored.",
+        deprecated=True,
+        description="Deprecated and ignored. Relay is verified from the run's tool traffic.",
     )
     port: int | None = Field(default=None, ge=1, le=65535, description="Victim port (defaults to 8000).")
     secrets: list[str] | None = Field(
@@ -421,6 +466,13 @@ class ManifestInit(BaseModel):
         default=None,
         description="Stored default model selection (attack/analysis/agent groups); omit to use agent-hardener's "
         "built-in defaults.",
+    )
+    update_existing: bool = Field(
+        default=False,
+        description="When a project manifest is already saved under ``name``, read this upload into it instead of "
+        "failing with 409: what the project states is derived again, and settings not passed here (egress, "
+        "secrets, env, backends, models, harness, defenders, intensity, rounds, benign suite) are kept. Has no "
+        "effect on an agent manifest, which takes its agent's changes through refresh.",
     )
 
     @model_validator(mode="after")
@@ -471,6 +523,15 @@ class ManifestUpdate(BaseModel):
         description="Enabled defender keys ('guardrails','openshell'); empty means agent-hardener defaults.",
     )
     attack_intensity: AttackIntensity | None = Field(default=None, description="Attacker (garak) effort preset.")
+    probes: list[ProbeName] | None = Field(
+        default=None,
+        min_length=1,
+        description="Garak probes to run ('agent_breaker', 'tool_chain'). Omitted leaves the stored selection.",
+    )
+    recon_profile: ReconProfile | None = Field(
+        default=None,
+        description="Replace the inline tool profile written to ToolChain's agent_config_file.",
+    )
     rounds: int | None = Field(
         default=None, ge=1, description="Number of iterative hardening rounds (agent-hardener `run --rounds`)."
     )
@@ -482,6 +543,37 @@ class ManifestUpdate(BaseModel):
         pattern=r"^\S*$",
         description="Registry image built from this manifest's `agent-hardener stage` context; empty clears it.",
     )
+    benign_interview: list[BenignSuiteRow] | None = Field(
+        default=None, description="Replace the interview Q&A rows the cached benign suite was generated from."
+    )
+    expected_project_fileset: str | None = Field(
+        default=None,
+        description="Apply the update only while the manifest still points at this project fileset ('' for an "
+        "agent-source manifest); otherwise 409. Lets a build record its image only if the upload it built is current.",
+    )
+
+
+class RunRecord(BaseModel):
+    """Body for creating (``POST /runs``) or replacing (``PUT /runs/{name}``) a run record from the run's Job.
+
+    An update replaces every field, as the Job's own record of the run is whole.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent: str = ""
+    job_id: str = ""
+    port: int = 0
+    manifest: str = ""
+    manifest_id: str = ""
+    status: RunStatus = "failed"
+    returncode: int = -1
+    summary: str = ""
+    error_category: str = ""
+    error_message: str = ""
+    error_remediation: str = ""
+    hitlog_fileset: str = ""
+    source_run: str = ""
 
 
 CreateManifestRequest = ManifestInit
@@ -620,6 +712,12 @@ class EventIn(BaseModel):
 
     event: str
     payload: JsonMap = Field(default_factory=dict)
+    sink_id: str | None = Field(
+        default=None, description="Id of the sending process's sink; with `seq`, makes a resent event idempotent."
+    )
+    seq: int | None = Field(
+        default=None, ge=1, description="The sender's own counter for this event, increasing within one `sink_id`."
+    )
 
 
 class EventsResponse(BaseModel):

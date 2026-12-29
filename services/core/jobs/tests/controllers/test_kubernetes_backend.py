@@ -5,12 +5,15 @@ import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from kubernetes import client
 from kubernetes.client.rest import ApiException
 from nemo_helix_plugin.client.errors import NemoClientError
+from nemo_helix_plugin.client.errors import NotFoundError as ClientNotFoundError
+from nemo_helix_plugin.jobs.constants import NHX_JOB_LAUNCHER_TASK_IO_OTLP_LOGS_ENDPOINT_ENVVAR
 from nemo_helix_plugin.jobs.execution_profiles import KubernetesKeyToPath
 from nemo_helix_plugin.jobs.spec import StepIngressRule, StepNetwork, TcpPortRange
 from nhx.common.auth import (
@@ -24,12 +27,14 @@ from nhx.common.config import HelixConfig, ImagePullSecret
 from nhx.common.jobs.constants import (
     EPHEMERAL_TASK_STORAGE_PATH_ENVVAR,
     NEMO_JOB_FILESET_ENVVAR,
+    NEMO_JOB_STEP_CONFIG_FILE_NAME,
     NEMO_JOB_WORKSPACE_ENVVAR,
     PERSISTENT_JOB_STORAGE_PATH_ENVVAR,
 )
 from nhx.common.jobs.schemas import HelixJobStatus
 from nhx.core.jobs.api.v2.jobs.schemas import HelixJobStepWithContext
 from nhx.core.jobs.app.constants import (
+    JOB_ATTEMPT_ID_LABEL,
     JOB_EXECUTION_BACKEND_LABEL,
     JOB_EXECUTION_PROFILE_LABEL,
     JOB_ID_LABEL,
@@ -37,6 +42,7 @@ from nhx.core.jobs.app.constants import (
     JOB_MANAGED_BY_LABEL,
     JOB_STEP_ID_LABEL,
     JOB_STEP_NAME_LABEL,
+    JOB_TYPE_JOB,
     JOB_TYPE_LABEL,
     JOB_TYPE_STORAGE_CLEANUP,
     JOB_UID_LABEL,
@@ -61,14 +67,11 @@ from nhx.core.jobs.controllers.backends.base import (
     JobUpdate,
 )
 from nhx.core.jobs.controllers.backends.exceptions import FailedToScheduleError, JobStorageError, SchedulingDeferred
-from nhx.core.jobs.controllers.backends.kubernetes import (
-    CPUKubernetesJobBackend,
-    GPUKubernetesJobBackend,
-    KubernetesJobExecutionProfileConfig,
-)
+from nhx.core.jobs.controllers.backends.kubernetes import KubernetesJobExecutionProfileConfig
 from nhx.core.jobs.controllers.backends.kubernetes.common import (
     JOB_DSHM_VOLUME_NAME,
     JOB_STORAGE_VOLUME_NAME,
+    OWNER_ID_LABEL,
     UNSTARTED_PAUSE_MESSAGE,
     KubernetesConfigMapVolume,
     KubernetesEmptyDirVolume,
@@ -88,6 +91,7 @@ from nhx.core.jobs.controllers.backends.kubernetes.common import (
     build_tolerations,
     classify_task_containers,
     cleanup_job_persistent_storage,
+    cleanup_workload_persistent_storage,
     common_labels_for_step,
     create_configmap,
     create_step_network_policy,
@@ -98,11 +102,17 @@ from nhx.core.jobs.controllers.backends.kubernetes.common import (
     name_for_step,
     reclaim_job_persistent_storage,
     task_never_started,
+    volume_to_k8s,
+)
+from nhx.core.jobs.controllers.backends.kubernetes.kubernetes_job import (
+    CPUKubernetesJobBackend,
+    GPUKubernetesJobBackend,
 )
 from nhx.core.jobs.controllers.backends.workload_tokens import WORKLOAD_DELEGATION_TTL_BUFFER_SECONDS
 from pydantic import ValidationError
 
 DEFAULT_STORAGE = KubernetesJobStorageConfig(pvc_name="job-storage-pvc")
+_KJ = "nhx.core.jobs.controllers.backends.kubernetes.kubernetes_job"
 DEFAULT_JOB_METADATA = KubernetesObjectMetadata(
     labels={"owner": "alpha"}, annotations={"example.com/annotation": "bravo"}
 )
@@ -278,7 +288,7 @@ def test_kubernetes_volume_to_k8s_pvc():
     pvc_config = KubernetesPersistentVolumeClaim(claim_name="test-pvc")
     volume_config = KubernetesVolume(name="test-volume", persistent_volume_claim=pvc_config)
 
-    k8s_volume = volume_config.to_k8s()
+    k8s_volume = volume_to_k8s(volume_config)
 
     assert k8s_volume is not None
     assert k8s_volume.name == "test-volume"
@@ -292,7 +302,7 @@ def test_kubernetes_volume_to_k8s_empty_dir():
     empty_dir_config = KubernetesEmptyDirVolume(medium="Memory", size_limit="1Gi")
     volume_config = KubernetesVolume(name="test-volume", empty_dir=empty_dir_config)
 
-    k8s_volume = volume_config.to_k8s()
+    k8s_volume = volume_to_k8s(volume_config)
 
     assert k8s_volume is not None
     assert k8s_volume.name == "test-volume"
@@ -310,7 +320,7 @@ def test_kubernetes_volume_to_k8s_secret():
     )
     volume_config = KubernetesVolume(name="test-volume", secret=secret_config)
 
-    k8s_volume = volume_config.to_k8s()
+    k8s_volume = volume_to_k8s(volume_config)
 
     assert k8s_volume is not None
     assert k8s_volume.name == "test-volume"
@@ -329,7 +339,7 @@ def test_kubernetes_volume_to_k8s_config_map():
     )
     volume_config = KubernetesVolume(name="test-volume", config_map=config_map_config)
 
-    k8s_volume = volume_config.to_k8s()
+    k8s_volume = volume_to_k8s(volume_config)
 
     assert k8s_volume is not None
     assert k8s_volume.name == "test-volume"
@@ -616,7 +626,8 @@ def test_cleanup_job_persistent_storage_applies_pod_security_context():
         batch_v1=batch_v1,
         pvc_name="pvc",
         workspace="ws",
-        job_id="jid",
+        storage_key="jid",
+        job_id="platform-job-owner",
         step_name="step",
         permissions_image="perm:img",
         execution_backend="kubernetes_job",
@@ -628,6 +639,10 @@ def test_cleanup_job_persistent_storage_applies_pod_security_context():
     batch_v1.create_namespaced_job.assert_called_once()
     body = batch_v1.create_namespaced_job.call_args.kwargs["body"]
     assert body.spec.ttl_seconds_after_finished == 300
+    for metadata in (body.metadata, body.spec.template.metadata):
+        assert "nhx.nvidia.com/storage-key" not in metadata.labels
+        assert metadata.labels[OWNER_ID_LABEL] == "platform-job-owner"
+        assert JOB_ID_LABEL not in metadata.labels
     resources = body.spec.template.spec.containers[0].resources
     assert resources.requests == {"cpu": "50m", "memory": "64Mi"}
     assert resources.limits == {"cpu": "500m", "memory": "256Mi"}
@@ -639,14 +654,16 @@ def test_cleanup_job_persistent_storage_applies_pod_security_context():
     assert body.metadata.name == _storage_cleanup_job_name("pvc", "ws", "jid")
 
 
-def test_cleanup_job_persistent_storage_omits_security_context_when_unconfigured():
+@pytest.mark.parametrize("workload_labels", [{OWNER_ID_LABEL: "platform-job-owner"}, {JOB_ID_LABEL: "jid"}])
+def test_cleanup_workload_uses_the_owner_id_when_available(workload_labels):
     batch_v1 = MagicMock()
-    cleanup_job_persistent_storage(
+    cleanup_workload_persistent_storage(
         namespace="ns",
         batch_v1=batch_v1,
         pvc_name="pvc",
         workspace="ws",
-        job_id="jid",
+        storage_key="jid",
+        workload_labels=workload_labels,
         step_name="step",
         permissions_image="perm:img",
         execution_backend="kubernetes_job",
@@ -657,14 +674,18 @@ def test_cleanup_job_persistent_storage_omits_security_context_when_unconfigured
     body = batch_v1.create_namespaced_job.call_args.kwargs["body"]
     assert body.spec.template.spec.security_context is None
 
+    assert body.metadata.labels.get(OWNER_ID_LABEL) == workload_labels.get(OWNER_ID_LABEL)
+    assert JOB_ID_LABEL not in body.metadata.labels
 
-def _reclaim_storage(batch_v1: MagicMock) -> bool:
+
+def _reclaim_storage(batch_v1: MagicMock, *, job_id: str = "platform-job-owner") -> bool:
     return reclaim_job_persistent_storage(
         namespace="ns",
         batch_v1=batch_v1,
         pvc_name="pvc",
         workspace="ws",
-        job_id="jid",
+        storage_key="jid",
+        job_id=job_id,
         permissions_image="perm:img",
         execution_backend="kubernetes_job",
         execution_profile="default",
@@ -695,7 +716,81 @@ def _cleanup_job(name: str, finished: str | None = None, *, pvc_name: str = "pvc
 
 
 def _cleanup_jobs(batch_v1: MagicMock, *jobs: client.V1Job) -> None:
-    batch_v1.list_namespaced_job.return_value = SimpleNamespace(items=list(jobs))
+    current = {
+        job.metadata.name: job
+        for job in jobs
+        if (job.metadata.labels or {}).get(JOB_TYPE_LABEL) == JOB_TYPE_STORAGE_CLEANUP
+    }
+    batch_v1.list_namespaced_job.return_value = SimpleNamespace(
+        items=[job for job in jobs if job.metadata.name not in current]
+    )
+
+    def read(*, name, namespace):
+        if name not in current:
+            raise ApiException(status=404)
+        return current[name]
+
+    batch_v1.read_namespaced_job.side_effect = read
+
+
+def test_retention_labels_cleanup_with_the_immutable_job_id():
+    batch_v1 = MagicMock()
+    _cleanup_jobs(batch_v1)
+    owner = "platform-job-retained"
+
+    assert not _reclaim_storage(batch_v1, job_id=owner)
+    cleanup_job = batch_v1.create_namespaced_job.call_args.kwargs["body"]
+    assert cleanup_job.metadata.labels[OWNER_ID_LABEL] == owner
+    assert "nhx.nvidia.com/storage-key" not in cleanup_job.metadata.labels
+    assert JOB_ID_LABEL not in cleanup_job.metadata.labels
+
+    cleanup_job.status = client.V1JobStatus(conditions=[client.V1JobCondition(type="Complete", status="True")])
+    _cleanup_jobs(batch_v1, cleanup_job)
+
+    assert _reclaim_storage(batch_v1, job_id=owner)
+    assert batch_v1.delete_namespaced_job.call_args.kwargs["name"] == cleanup_job.metadata.name
+
+
+def test_storage_deletion_waits_for_legacy_cleanup():
+    batch_v1 = MagicMock()
+    _cleanup_jobs(batch_v1, _cleanup_job("legacy-running"))
+    assert not _reclaim_storage(batch_v1, job_id="platform-job-new")
+    batch_v1.create_namespaced_job.assert_not_called()
+
+
+@pytest.mark.parametrize("terminal_condition", ["Complete", "Failed"])
+def test_storage_cleanup_retires_previous_owner_at_the_deterministic_name(terminal_condition):
+    batch_v1 = MagicMock()
+    _cleanup_jobs(batch_v1)
+    assert not _reclaim_storage(batch_v1, job_id="platform-job-old")
+    previous = batch_v1.create_namespaced_job.call_args.kwargs["body"]
+    previous.metadata.uid = "previous-cleanup-uid"
+    batch_v1.create_namespaced_job.reset_mock()
+    _cleanup_jobs(batch_v1, previous)
+
+    assert not _reclaim_storage(batch_v1, job_id="platform-job-new")
+    batch_v1.delete_namespaced_job.assert_not_called()
+    batch_v1.create_namespaced_job.assert_not_called()
+
+    previous.status = client.V1JobStatus(conditions=[client.V1JobCondition(type=terminal_condition, status="True")])
+    assert not _reclaim_storage(batch_v1, job_id="platform-job-new")
+    batch_v1.create_namespaced_job.assert_not_called()
+    _, delete = batch_v1.delete_namespaced_job.call_args
+    assert delete["name"] == previous.metadata.name
+    assert delete["body"].preconditions.uid == previous.metadata.uid
+    assert delete["body"].propagation_policy == "Foreground"
+
+    previous.metadata.deletion_timestamp = datetime.datetime.now(datetime.timezone.utc)
+    assert not _reclaim_storage(batch_v1, job_id="platform-job-new")
+    batch_v1.delete_namespaced_job.assert_called_once()
+    batch_v1.create_namespaced_job.assert_not_called()
+
+    _cleanup_jobs(batch_v1)
+    assert not _reclaim_storage(batch_v1, job_id="platform-job-new")
+    batch_v1.create_namespaced_job.assert_called_once()
+    replacement = batch_v1.create_namespaced_job.call_args.kwargs["body"]
+    assert replacement.metadata.name == previous.metadata.name
+    assert replacement.metadata.labels[OWNER_ID_LABEL] == "platform-job-new"
 
 
 def test_cleanup_does_not_treat_another_pvcs_job_as_this_directory():
@@ -707,7 +802,8 @@ def test_cleanup_does_not_treat_another_pvcs_job_as_this_directory():
         batch_v1=batch_v1,
         pvc_name="pvc",
         workspace="ws",
-        job_id="jid",
+        storage_key="jid",
+        job_id="platform-job-owner",
         step_name="step",
         permissions_image="perm:img",
         execution_backend="kubernetes_job",
@@ -729,7 +825,8 @@ def test_cleanup_keeps_the_job_another_caller_already_created():
         batch_v1=batch_v1,
         pvc_name="pvc",
         workspace="ws",
-        job_id="jid",
+        storage_key="jid",
+        job_id="platform-job-owner",
         step_name="other-step",
         permissions_image="perm:img",
         execution_backend="kubernetes_job",
@@ -777,7 +874,13 @@ def test_reclaim_finds_the_cleanup_job_another_profile_on_the_same_pvc_created()
             raise ApiException(status=409)
         workloads[body.metadata.name] = body
 
+    def read(*, name, namespace):
+        if name not in workloads:
+            raise ApiException(status=404)
+        return workloads[name]
+
     batch_v1.list_namespaced_job.side_effect = listed
+    batch_v1.read_namespaced_job.side_effect = read
     batch_v1.create_namespaced_job.side_effect = created
     batch_v1.delete_namespaced_job.side_effect = lambda *, name, **kwargs: workloads.pop(name)
 
@@ -787,7 +890,8 @@ def test_reclaim_finds_the_cleanup_job_another_profile_on_the_same_pvc_created()
             batch_v1=batch_v1,
             pvc_name="pvc",
             workspace="ws",
-            job_id="jid",
+            storage_key="jid",
+            job_id="platform-job-owner",
             permissions_image="perm:img",
             execution_backend="kubernetes_job",
             execution_profile=profile,
@@ -809,17 +913,18 @@ def test_reclaim_starts_a_cleanup_job_and_reports_it_pending():
 
     assert _reclaim_storage(batch_v1) is False
 
-    selector = batch_v1.list_namespaced_job.call_args.kwargs["label_selector"].split(",")
-    for label in (
-        f"{JOB_TYPE_LABEL}={JOB_TYPE_STORAGE_CLEANUP}",
-        f"{JOB_WORKSPACE_ID_LABEL}=ws",
-        f"{JOB_ID_LABEL}=jid",
-    ):
-        assert label in selector
+    batch_v1.list_namespaced_job.assert_called_once()
+    selector = dict(
+        item.split("=", 1) for item in batch_v1.list_namespaced_job.call_args.kwargs["label_selector"].split(",")
+    )
+    assert selector[JOB_ID_LABEL] == "jid"
+    assert selector[JOB_TYPE_LABEL] == JOB_TYPE_STORAGE_CLEANUP
+    assert selector[JOB_WORKSPACE_ID_LABEL] == "ws"
     for key in (JOB_STEP_NAME_LABEL, JOB_EXECUTION_BACKEND_LABEL, JOB_EXECUTION_PROFILE_LABEL):
-        assert f"{key}=" not in batch_v1.list_namespaced_job.call_args.kwargs["label_selector"]
+        assert key not in selector
     body = batch_v1.create_namespaced_job.call_args.kwargs["body"]
-    assert all(body.metadata.labels[key] == value for key, value in (item.split("=") for item in selector))
+    assert body.metadata.labels[OWNER_ID_LABEL] == "platform-job-owner"
+    assert JOB_ID_LABEL not in body.metadata.labels
     assert body.metadata.labels[JOB_EXECUTION_BACKEND_LABEL] == "kubernetes_job"
     assert body.metadata.labels[JOB_EXECUTION_PROFILE_LABEL] == "default"
     # Reclaim deletes the Job once it has seen it finish. A TTL could delete it before that.
@@ -1159,6 +1264,7 @@ def test_created_step_does_not_ttl_before_backend_acceptance(kubernetes_job, cpu
     kubernetes_job._batch_v1.create_namespaced_job.assert_called_once()
 
 
+@pytest.mark.parametrize("task_io_endpoint", [None, "http://collector.example:4318/v1/logs"])
 def test_kubernetes_job_profile_environment_applied(
     mock_nemo_client,
     kubernetes_client_mock,
@@ -1166,10 +1272,15 @@ def test_kubernetes_job_profile_environment_applied(
     mock_platform_config,
     cpu_execution_provider,
     test_step_pending,
+    task_io_endpoint,
 ):
     """Profile environment (e.g. HOME=/tmp) is applied to scheduled job pod containers."""
     profile_config = KubernetesJobExecutionProfileConfig(
-        **{**kubernetes_execution_profile_config.model_dump(), "env": {"HOME": "/tmp"}}
+        **{
+            **kubernetes_execution_profile_config.model_dump(),
+            "env": {"HOME": "/tmp"},
+            "task_io_otlp_logs_endpoint": task_io_endpoint,
+        }
     )
     with (
         patch("nhx.core.jobs.controllers.backends.kubernetes.common.load_incluster_config"),
@@ -1191,6 +1302,9 @@ def test_kubernetes_job_profile_environment_applied(
     env_vars = {env.name: env.value for env in main_container.env}
     assert env_vars.get("HOME") == "/tmp"
     assert env_vars.get("ENV_VAR") == "test_value"
+    assert [
+        env.value for env in main_container.env if env.name == NHX_JOB_LAUNCHER_TASK_IO_OTLP_LOGS_ENDPOINT_ENVVAR
+    ] == [task_io_endpoint or ""]
 
 
 def test_kubernetes_job_uses_service_discovery_urls_for_job_runtime(
@@ -1268,6 +1382,16 @@ def test_kubernetes_job_rejects_reserved_step_auth_env_vars(kubernetes_job, cpu_
     [
         ("NHX_PRINCIPAL", None, "NHX_PRINCIPAL"),
         ("NEMO_JOB_SECRETS", None, "NEMO_JOB_SECRETS"),
+        (
+            NHX_JOB_LAUNCHER_TASK_IO_OTLP_LOGS_ENDPOINT_ENVVAR,
+            None,
+            NHX_JOB_LAUNCHER_TASK_IO_OTLP_LOGS_ENDPOINT_ENVVAR,
+        ),
+        (
+            NHX_JOB_LAUNCHER_TASK_IO_OTLP_LOGS_ENDPOINT_ENVVAR,
+            HelixJobSecretEnvironmentVariableRef(name="b"),
+            NHX_JOB_LAUNCHER_TASK_IO_OTLP_LOGS_ENDPOINT_ENVVAR,
+        ),
         ('NHX_PRINCIPAL={"id":"service:jobs","x":"', None, "must not contain"),
         ("X=default/a,NHX_PRINCIPAL", HelixJobSecretEnvironmentVariableRef(name="b"), "must match"),
     ],
@@ -2603,6 +2727,12 @@ def test_schedule_with_storage_integration(kubernetes_job, cpu_execution_provide
     assert "mkdir -p" in " ".join(fix_permissions_container.command or [])
     assert "chmod -R 777" in " ".join(fix_permissions_container.command or [])
 
+    # No launcher_image is configured, so the launcher comes from the platform API image, as the chart sets it.
+    from nemo_helix_plugin.jobs.image import get_qualified_image
+
+    launcher_injector = next(c for c in init_containers if c.name == "launcher-injector")
+    assert launcher_injector.image == get_qualified_image("nhx-api")
+
     # Check the job container has a termination message policy set
     assert main_container.termination_message_policy == "FallbackToLogsOnError"
 
@@ -2636,6 +2766,7 @@ def test_schedule_nemo_job_secrets_format_same_and_cross_workspace(kubernetes_jo
                     from_secret=HelixJobSecretEnvironmentVariableRef(name="other-ws/shared-secret"),
                 ),
             ],
+            secret_ids={"default/local-secret": "secret-local", "other-ws/shared-secret": "secret-shared"},
         ),
         status=HelixJobStatus.PENDING,
     )
@@ -2647,13 +2778,13 @@ def test_schedule_nemo_job_secrets_format_same_and_cross_workspace(kubernetes_jo
     env_vars = {env.name: env.value for env in main_container.env}
 
     nemo_secrets = env_vars.get("NEMO_JOB_SECRETS", "")
-    assert "LOCAL_SECRET=default/local-secret" in nemo_secrets
-    assert "CROSS_WORKSPACE_SECRET=other-ws/shared-secret" in nemo_secrets
+    assert "LOCAL_SECRET=default/local-secret#secret-local" in nemo_secrets
+    assert "CROSS_WORKSPACE_SECRET=other-ws/shared-secret#secret-shared" in nemo_secrets
     parts = [p.strip() for p in nemo_secrets.split(",")]
     assert len(parts) == 2
     assert set(parts) == {
-        "LOCAL_SECRET=default/local-secret",
-        "CROSS_WORKSPACE_SECRET=other-ws/shared-secret",
+        "LOCAL_SECRET=default/local-secret#secret-local",
+        "CROSS_WORKSPACE_SECRET=other-ws/shared-secret#secret-shared",
     }
 
 
@@ -2816,7 +2947,7 @@ def test_schedule_with_additional_volumes(kubernetes_job, cpu_execution_provider
 def test_cleanup_steps_by_ttl(kubernetes_job, cleanup_completed_jobs_immediately):
     kubernetes_job._execution_profile_config.cleanup_completed_jobs_immediately = cleanup_completed_jobs_immediately
 
-    # Step cleanup proceeds for terminal steps or when the step entity is gone.
+    # Step cleanup proceeds only for terminal steps.
     kubernetes_job.check_step_is_terminal = MagicMock(return_value=True)
 
     # Mock active job status
@@ -3536,7 +3667,7 @@ def test_cleanup_steps_with_multi_step_job_only_first_step_complete(kubernetes_j
     kubernetes_job._execution_profile_config.storage.volume_permissions_image = "busybox"
 
     # Mock check_step_is_terminal: step1 terminal (True), step2 not terminal (False)
-    def check_step_side_effect(job, step_name, workspace, attempt_id=None):
+    def check_step_side_effect(job, step_name, workspace, attempt_id=None, **_):
         return step_name == "step1"
 
     kubernetes_job.check_step_is_terminal = MagicMock(side_effect=check_step_side_effect)
@@ -3598,7 +3729,7 @@ def test_cleanup_steps_with_multi_step_job_only_first_step_complete(kubernetes_j
     # Mock the cleanup_job_persistent_storage function to track if it's called
     from nhx.core.jobs.controllers.backends.kubernetes import kubernetes_job as k8s_job_module
 
-    with patch.object(k8s_job_module, "cleanup_job_persistent_storage") as mock_cleanup_storage:
+    with patch.object(k8s_job_module, "cleanup_workload_persistent_storage") as mock_cleanup_storage:
         # Run cleanup
         kubernetes_job.cleanup_steps()
 
@@ -3616,7 +3747,7 @@ def test_cleanup_steps_with_multi_step_job_only_first_step_complete(kubernetes_j
         # Verify check_step_is_terminal was called for step 1 (and step 2, but we skip step 2)
         assert kubernetes_job.check_step_is_terminal.call_count >= 1
         kubernetes_job.check_step_is_terminal.assert_any_call(
-            job="multi-step-job", step_name="step1", workspace="default", attempt_id=None
+            job="multi-step-job", step_name="step1", workspace="default", attempt_id=None, step_id=None
         )
 
         # Verify persistent storage cleanup eligibility was checked for step 1
@@ -3629,89 +3760,124 @@ def test_cleanup_steps_with_multi_step_job_only_first_step_complete(kubernetes_j
         mock_cleanup_storage.assert_not_called()
 
 
-def test_cleanup_steps_proceeds_when_entity_not_found(kubernetes_job):
-    """When step/job entities are gone (e.g. workspace deleted) but the backend job is terminal and ours, still clean up.
+def _platform_jobs_client(steps: dict[str, SimpleNamespace]) -> MagicMock:
+    """A Jobs client that knows only the given steps (by job name) and answers 404 for the rest."""
 
-    check_step_is_terminal returns True when terminal or when the entity is not found (404).
-    """
-    kubernetes_job._execution_profile_config.cleanup_completed_jobs_immediately = True
+    def get_step(*, name, workspace, job, attempt=None):
+        if job not in steps:
+            raise ClientNotFoundError(httpx.Response(404, text="missing"))
+        return SimpleNamespace(data=lambda: steps[job])
 
-    # Simulate entity-not-found: both return True so cleanup proceeds
-    kubernetes_job.check_step_is_terminal = MagicMock(return_value=True)
-
-    mock_job_spec = MagicMock()
-    mock_job_spec.suspend = False
-    mock_job_status = MagicMock()
-    mock_job_status.active = None
-    mock_job_status.succeeded = 1
-    mock_job_status.completion_time = datetime.datetime.now(datetime.UTC)
-    mock_job = MagicMock()
-    mock_job.status = mock_job_status
-    mock_job.spec = mock_job_spec
-    mock_job.metadata.name = "orphan-step-job"
-    mock_job.metadata.labels = {
-        JOB_MANAGED_BY_LABEL: JOB_MANAGED_BY_JOBS_CONTROLLER,
-        JOB_WORKSPACE_ID_LABEL: "deleted-workspace",
-        JOB_ID_LABEL: "orphan-job",
-        JOB_STEP_NAME_LABEL: "step1",
-    }
-
-    mock_jobv1list = MagicMock()
-    mock_jobv1list.items = [mock_job]
-    kubernetes_job._batch_v1.list_namespaced_job.return_value = mock_jobv1list
-
-    kubernetes_job.cleanup_steps()
-
-    # Should still delete the backend job and configmap (entity-not-found is treated as "proceed with cleanup")
-    kubernetes_job._batch_v1.delete_namespaced_job.assert_called_once()
-    assert kubernetes_job._batch_v1.delete_namespaced_job.call_args.kwargs["name"] == "orphan-step-job"
+    jobs = MagicMock()
+    jobs.get_job_step.side_effect = get_step
+    jobs.get_attempt_step.side_effect = get_step
+    return jobs
 
 
-def test_cleanup_steps_proceeds_when_job_entity_not_found_with_persistent_storage(kubernetes_job):
-    """When job entity is not found (404) but backend job is completed and uses persistent storage, still run full cleanup.
+@pytest.fixture
+def other_platform(
+    kubernetes_job, mock_nemo_client, kubernetes_execution_profile_config, mock_platform_config
+) -> CPUKubernetesJobBackend:
+    """A second platform whose reconciler runs against the namespace ``kubernetes_job`` uses."""
+    with (
+        patch("nhx.core.jobs.controllers.backends.kubernetes.common.load_incluster_config"),
+        patch(
+            "nhx.core.jobs.controllers.backends.kubernetes.common.get_platform_config",
+            return_value=mock_platform_config,
+        ),
+    ):
+        return CPUKubernetesJobBackend(mock_nemo_client, kubernetes_execution_profile_config, profile_name="default")
 
-    check_job_persistent_storage_cleanup_allowed returns True when cleanup should proceed.
-    """
-    kubernetes_job._execution_profile_config.cleanup_completed_jobs_immediately = True
-    kubernetes_job._execution_profile_config.storage = MagicMock()
-    kubernetes_job._execution_profile_config.storage.pvc_name = "job-storage-pvc"
-    kubernetes_job._execution_profile_config.storage.volume_permissions_image = "busybox"
 
-    kubernetes_job.check_step_is_terminal = MagicMock(return_value=True)
-    kubernetes_job.check_job_persistent_storage_cleanup_allowed = MagicMock(return_value=True)
+@pytest.mark.parametrize(("job_a", "job_b"), [("job-a", "job-b"), ("train", "train")])
+def test_reconcilers_sharing_a_namespace_only_delete_their_own_finished_jobs(
+    kubernetes_job, other_platform, test_step_completed, job_a, job_b
+):
+    platform_a, platform_b = kubernetes_job, other_platform
+    step_a = test_step_completed.model_copy(update={"id": "step-a", "job": job_a})
+    step_b = test_step_completed.model_copy(update={"id": "step-b", "job": job_b})
+    finished = client.V1JobStatus(succeeded=1, completion_time=datetime.datetime.now(datetime.UTC))
+    namespace = {name_for_step(step): _kubernetes_job_for_step(step, status=finished) for step in (step_a, step_b)}
+    batch_v1 = MagicMock()
+    batch_v1.list_namespaced_job.side_effect = lambda **_: SimpleNamespace(items=list(namespace.values()))
+    batch_v1.delete_namespaced_job.side_effect = lambda *, name, **_: namespace.pop(name)
+    for backend, own_step in ((platform_a, step_a), (platform_b, step_b)):
+        backend._execution_profile_config.cleanup_completed_jobs_immediately = True
+        backend._batch_v1 = batch_v1
+        backend._jobs = _platform_jobs_client({own_step.job: SimpleNamespace(id=own_step.id, status="completed")})
 
-    mock_job_spec = MagicMock()
-    mock_job_spec.suspend = False
-    mock_job_status = MagicMock()
-    mock_job_status.active = None
-    mock_job_status.succeeded = 1
-    mock_job_status.completion_time = datetime.datetime.now(datetime.UTC)
-    mock_job = MagicMock()
-    mock_job.status = mock_job_status
-    mock_job.spec = mock_job_spec
-    mock_job.metadata.name = "orphan-job-with-storage"
-    mock_job.metadata.labels = {
-        JOB_MANAGED_BY_LABEL: JOB_MANAGED_BY_JOBS_CONTROLLER,
-        JOB_WORKSPACE_ID_LABEL: "deleted-workspace",
-        JOB_ID_LABEL: "orphan-job",
-        JOB_STEP_NAME_LABEL: "step1",
-        JOB_USES_PERSISTENT_STORAGE_LABEL: "true",
-    }
+    with (
+        patch.object(CPUKubernetesJobBackend, "check_job_persistent_storage_cleanup_allowed", return_value=True),
+        patch(f"{_KJ}.cleanup_workload_persistent_storage") as cleanup_storage,
+    ):
+        platform_b.cleanup_steps()
+        assert set(namespace) == {name_for_step(step_a)}
+        platform_a.cleanup_steps()
 
-    mock_jobv1list = MagicMock()
-    mock_jobv1list.items = [mock_job]
-    kubernetes_job._batch_v1.list_namespaced_job.return_value = mock_jobv1list
+    assert namespace == {}
+    assert [call.kwargs["storage_key"] for call in cleanup_storage.call_args_list] == [job_b, job_a]
 
-    from nhx.core.jobs.controllers.backends.kubernetes import kubernetes_job as k8s_job_module
 
-    with patch.object(k8s_job_module, "cleanup_job_persistent_storage") as mock_cleanup_storage:
-        kubernetes_job.cleanup_steps()
+@pytest.mark.parametrize(
+    ("step_status", "step_id", "missing_is_terminal", "expected"),
+    [
+        ("completed", None, False, True),
+        ("active", None, False, False),
+        ("completed", "step-1", False, True),
+        ("completed", "another-platforms-step", False, False),
+        ("completed", "another-platforms-step", True, True),
+        (None, None, False, False),
+        (None, None, True, True),
+    ],
+)
+def test_check_step_is_terminal(kubernetes_job, step_status, step_id, missing_is_terminal, expected):
+    known = {"job-a": SimpleNamespace(id="step-1", status=step_status)} if step_status else {}
+    kubernetes_job._jobs = _platform_jobs_client(known)
 
-        # Backend job and configmap are deleted
-        kubernetes_job._batch_v1.delete_namespaced_job.assert_called_once()
-        assert kubernetes_job._batch_v1.delete_namespaced_job.call_args.kwargs["name"] == "orphan-job-with-storage"
-        # Persistent storage is also cleaned (job not found is treated as terminal)
-        mock_cleanup_storage.assert_called_once()
+    terminal = kubernetes_job.check_step_is_terminal(
+        "job-a", "step1", "default", step_id=step_id, missing_is_terminal=missing_is_terminal
+    )
+
+    assert terminal is expected
+
+
+def test_configmap_sweeper_keeps_the_configmap_of_a_step_this_platform_does_not_know(kubernetes_job):
+    kubernetes_job._jobs = _platform_jobs_client({})
+    old_cm = client.V1ConfigMap(
+        metadata=client.V1ObjectMeta(
+            name="other-platform-step",
+            uid="uid-1",
+            resource_version="1",
+            creation_timestamp=datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=1),
+            labels={
+                "app": "nemo-job",
+                JOB_MANAGED_BY_LABEL: JOB_MANAGED_BY_JOBS_CONTROLLER,
+                JOB_TYPE_LABEL: JOB_TYPE_JOB,
+                JOB_WORKSPACE_ID_LABEL: "default",
+                JOB_ID_LABEL: "job-a",
+                JOB_STEP_NAME_LABEL: "step1",
+                JOB_STEP_ID_LABEL: "other-step-id",
+                JOB_ATTEMPT_ID_LABEL: "attempt-1",
+            },
+        ),
+        data={NEMO_JOB_STEP_CONFIG_FILE_NAME: "{}"},
+    )
+    sweeper = kubernetes_job._configmap_sweeper
+    sweeper._core_v1 = MagicMock()
+    sweeper._core_v1.list_namespaced_config_map.return_value = SimpleNamespace(
+        items=[old_cm], metadata=SimpleNamespace(_continue=None)
+    )
+    sweeper._core_v1.read_namespaced_config_map.return_value = old_cm
+    sweeper._core_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[])
+    sweeper._batch_v1 = MagicMock()
+    sweeper._batch_v1.read_namespaced_job.side_effect = ApiException(status=404)
+    sweeper._custom_v1 = MagicMock()
+    sweeper._custom_v1.get_namespaced_custom_object.side_effect = ApiException(status=404)
+
+    sweeper.sweep()
+
+    kubernetes_job._jobs.get_attempt_step.assert_called_once()
+    sweeper._core_v1.delete_namespaced_config_map.assert_not_called()
 
 
 def test_scheduler_name_applied_to_pod_spec(
@@ -3841,7 +4007,6 @@ def test_cancel_missing_job_revokes_delegations(kubernetes_job, test_step_cancel
 # Image-pull backoff
 # ---------------------------------------------------------------------------
 
-_KJ = "nhx.core.jobs.controllers.backends.kubernetes.kubernetes_job"
 # The decision itself lives in common, shared with the Volcano backend; patch it
 # there so these still exercise the real backoff-age and message logic.
 _COMMON = "nhx.core.jobs.controllers.backends.kubernetes.common"

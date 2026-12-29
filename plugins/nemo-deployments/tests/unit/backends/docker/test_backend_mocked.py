@@ -44,6 +44,7 @@ from nemo_deployments_plugin.backends.labels import (
     companion_container_name,
     container_name,
     deployment_key,
+    volume_identity_labels,
 )
 from nemo_deployments_plugin.constants import MANAGED_BY_LABEL
 from nemo_deployments_plugin.entities import Deployment, DeploymentConfig, WorkloadIdentitySpec
@@ -316,16 +317,15 @@ async def test_create_deployment_uses_workload_identity_token_ttl(
 
 
 @pytest.mark.asyncio
-async def test_create_deployment_mounts_workload_identity_on_auth_proxy_sidecar(
+async def test_create_deployment_automatically_mounts_workload_identity_on_auth_proxy_sidecar(
     docker_backend: DockerDeploymentBackend,
     mock_entities: AsyncMock,
     mock_docker_client: MagicMock,
 ) -> None:
     config = _workload_identity_config().model_copy(
         update={
-            "auth_proxy_sidecar": True,
-            "auth_proxy_sidecar_identity": "agents",
-            "auth_proxy_sidecar_on_behalf_of": "user:alice",
+            "auth_proxy_sidecar": False,
+            "workload_identity": None,
         }
     )
     workload_store = _workload_store()
@@ -337,6 +337,8 @@ async def test_create_deployment_mounts_workload_identity_on_auth_proxy_sidecar(
 
     with (
         patch("nemo_deployments_plugin.auth_proxy.platform_auth_enabled", return_value=True),
+        patch("nemo_deployments_plugin.deployment_auth.platform_auth_enabled", return_value=True),
+        patch("nemo_deployments_plugin.deployment_auth.is_workload_identity_token_exchange_enabled", return_value=True),
         patch(
             "nemo_deployments_plugin.backends.workload_identity.is_workload_identity_token_exchange_enabled",
             return_value=True,
@@ -904,10 +906,12 @@ def _delivered_files(put_archive: MagicMock) -> dict[str, bytes]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sidecar_count", [0, 1, 2])
 async def test_create_deployment_delivers_config_files_before_start(
     docker_backend: DockerDeploymentBackend,
     mock_entities: AsyncMock,
     mock_docker_client: MagicMock,
+    sidecar_count: int,
 ) -> None:
     """``config_files`` land in the container's filesystem before it starts.
 
@@ -916,10 +920,22 @@ async def test_create_deployment_delivers_config_files_before_start(
     delivery entirely used to be silent, and delivering it late
     fails the same way.
     """
-    mock_entities.get.return_value = config_files_config()
+    config = config_files_config()
+    config = config.model_copy(
+        update={
+            "containers": [
+                *config.containers,
+                *(
+                    config.containers[0].model_copy(update={"name": f"sidecar-{index}"})
+                    for index in range(sidecar_count)
+                ),
+            ]
+        }
+    )
+    mock_entities.get.return_value = config
     mock_docker_client.containers.get.side_effect = NotFound("missing")
-    created = MagicMock(id="abc123")
-    mock_docker_client.containers.create.return_value = created
+    containers = [MagicMock(id=f"container-{index}") for index in range(sidecar_count + 1)]
+    mock_docker_client.containers.create.side_effect = containers
 
     update = await docker_backend.create_deployment(
         workspace="default",
@@ -930,9 +946,11 @@ async def test_create_deployment_delivers_config_files_before_start(
     )
 
     assert update.status == "STARTING"
-    assert _delivered_files(created.put_archive) == {"/tmp/nemo/config.yaml": b"workflow:\n  _type: react_agent\n"}
-    method_order = [name for name, _, _ in created.mock_calls]
-    assert method_order.index("put_archive") < method_order.index("start")
+    assert mock_docker_client.containers.create.call_count == len(containers)
+    for created in containers:
+        assert _delivered_files(created.put_archive) == {"/tmp/nemo/config.yaml": b"workflow:\n  _type: react_agent\n"}
+        method_order = [name for name, _, _ in created.mock_calls]
+        assert method_order.index("put_archive") < method_order.index("start")
 
 
 @pytest.mark.asyncio
@@ -1210,18 +1228,12 @@ async def test_create_lora_group_fails_when_init_nonzero(
 
 
 @pytest.mark.asyncio
-async def test_create_falls_back_to_local_image_when_pull_fails(
+async def test_create_uses_a_local_image_without_pulling(
     mock_client: MagicMock,
     mock_entities: AsyncMock,
     mock_docker_client: MagicMock,
 ) -> None:
-    """A pull failure is tolerated when the image is already present locally.
-
-    Local-only images (e.g. the LoRA adapters sidecar ``nhx-api:local``) are not
-    pullable from a registry; the backend uses the local copy instead of failing.
-    """
-    from unittest.mock import patch
-
+    """An image the daemon already has, such as a locally built ``nhx-api:local``, is used as is."""
     with (
         patch("nemo_deployments_plugin.backends.docker.backend.AsyncEntitiesClient"),
         patch("nemo_deployments_plugin.backends.docker.backend.NemoEntitiesClient", return_value=mock_entities),
@@ -1229,13 +1241,11 @@ async def test_create_falls_back_to_local_image_when_pull_fails(
         patch("nemo_deployments_plugin.backends.docker.backend.probe_docker", return_value=ProbeResult(available=True)),
         patch("nemo_deployments_plugin.backends.docker.backend._docker_from_env", return_value=mock_docker_client),
     ):
-        # pull_images enabled so the pull path runs
         backend = DockerDeploymentBackend(mock_client, {"docker_timeout": 60, "pull_images": True})
         backend._client = mock_docker_client
 
     mock_entities.get.return_value = sample_config()
     mock_docker_client.containers.get.side_effect = NotFound("missing")
-    mock_docker_client.images.pull.side_effect = APIError("404 not found")
     mock_docker_client.images.get.return_value = MagicMock()  # present locally
     mock_docker_client.containers.create.return_value = MagicMock(id="abc123")
 
@@ -1248,19 +1258,23 @@ async def test_create_falls_back_to_local_image_when_pull_fails(
     )
 
     assert update.status == "STARTING"
-    mock_docker_client.images.get.assert_called_once()
+    mock_docker_client.images.pull.assert_not_called()
     mock_docker_client.containers.create.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_create_fails_when_pull_fails_and_no_local_image(
+@pytest.mark.parametrize(
+    "pull_error",
+    [APIError("404 not found"), DockerException("connection aborted")],
+    ids=["registry-error", "transport-error"],
+)
+async def test_create_fails_and_frees_gpus_when_a_missing_image_cannot_be_pulled(
     mock_client: MagicMock,
     mock_entities: AsyncMock,
     mock_docker_client: MagicMock,
+    pull_error: Exception,
 ) -> None:
-    """If the image cannot be pulled AND is not present locally, create fails."""
-    from unittest.mock import patch
-
+    """A missing image that cannot be pulled fails the create and returns its GPUs to the pool."""
     with (
         patch("nemo_deployments_plugin.backends.docker.backend.AsyncEntitiesClient"),
         patch("nemo_deployments_plugin.backends.docker.backend.NemoEntitiesClient", return_value=mock_entities),
@@ -1270,22 +1284,27 @@ async def test_create_fails_when_pull_fails_and_no_local_image(
     ):
         backend = DockerDeploymentBackend(mock_client, {"docker_timeout": 60, "pull_images": True})
         backend._client = mock_docker_client
+    gpu_pool = MagicMock()
+    gpu_pool.allocate_gpu.return_value = [0]
+    backend._gpu_pool = gpu_pool
 
     mock_entities.get.return_value = sample_config()
     mock_docker_client.containers.get.side_effect = NotFound("missing")
-    mock_docker_client.images.pull.side_effect = APIError("404 not found")
     mock_docker_client.images.get.side_effect = NotFound("missing locally")
+    mock_docker_client.images.pull.side_effect = pull_error
 
-    update = await backend.create_deployment(
-        workspace="default",
-        name="srv",
-        config_name="cfg1",
-        labels={"managed-by": MANAGED_BY_LABEL},
-        backend_config={},
-    )
+    with patch("nemo_deployments_plugin.backends.docker.backend.gpu_count_from_container", return_value=1):
+        update = await backend.create_deployment(
+            workspace="default",
+            name="srv",
+            config_name="cfg1",
+            labels={"managed-by": MANAGED_BY_LABEL},
+            backend_config={},
+        )
 
     assert update.status == "FAILED"
     assert "pull image" in update.status_message.lower()
+    gpu_pool.release_gpu.assert_called_once_with(deployment_key("default", "srv"))
     mock_docker_client.containers.create.assert_not_called()
 
 
@@ -1459,6 +1478,35 @@ async def test_create_volume_runs_init_chmod_container(
 
 
 @pytest.mark.asyncio
+async def test_create_volume_stays_pending_and_retries_when_init_chmod_fails(
+    docker_backend: DockerDeploymentBackend,
+    mock_docker_client: MagicMock,
+) -> None:
+    """FAILED is terminal and fails every deployment that mounts the volume, so a transient
+    error (here the init image pull) leaves the volume PENDING; the next reconcile retries.
+    """
+    existing = MagicMock(name="vol")
+    existing.attrs = {"Labels": volume_identity_labels("default", "weights", resource_scope=DEFAULT_RESOURCE_SCOPE)}
+    mock_docker_client.volumes.get.side_effect = [NotFound("missing"), existing]
+    mock_docker_client.containers.run.side_effect = [APIError("pull access denied for busybox"), None]
+    backend_config = {"docker": {"initChmod": "0777", "initImage": "docker.io/library/busybox"}}
+
+    first = await docker_backend.create_volume(
+        workspace="default", name="weights", size="40Gi", access_modes=["ReadWriteOnce"], backend_config=backend_config
+    )
+    second = await docker_backend.create_volume(
+        workspace="default", name="weights", size="40Gi", access_modes=["ReadWriteOnce"], backend_config=backend_config
+    )
+
+    assert first.status == "PENDING"
+    assert "retrying" in first.status_message
+    assert "pull access denied" in first.status_message
+    assert second.status == "BOUND"
+    mock_docker_client.volumes.create.assert_called_once()
+    assert mock_docker_client.containers.run.call_count == 2
+
+
+@pytest.mark.asyncio
 async def test_create_volume_without_init_chmod_skips_container(
     docker_backend: DockerDeploymentBackend,
     mock_docker_client: MagicMock,
@@ -1479,14 +1527,16 @@ async def test_create_volume_without_init_chmod_skips_container(
 
 
 @pytest.mark.asyncio
-async def test_create_volume_skips_init_chmod_when_volume_exists(
+async def test_create_volume_reruns_init_chmod_when_volume_already_exists(
     docker_backend: DockerDeploymentBackend,
     mock_docker_client: MagicMock,
 ) -> None:
-    """The init chmod container runs only on a fresh create, not when reusing an
-    already-initialized volume — otherwise every reconcile would spin one up.
+    """A PENDING volume that already exists may be left over from a controller that stopped
+    before the chmod finished, so the idempotent init container runs again without recreating it.
     """
-    mock_docker_client.volumes.get.return_value = MagicMock(name="vol")  # already exists
+    existing = MagicMock(name="vol")  # already exists, created by this platform scope
+    existing.attrs = {"Labels": volume_identity_labels("default", "weights", resource_scope=DEFAULT_RESOURCE_SCOPE)}
+    mock_docker_client.volumes.get.return_value = existing
 
     update = await docker_backend.create_volume(
         workspace="default",
@@ -1497,6 +1547,45 @@ async def test_create_volume_skips_init_chmod_when_volume_exists(
     )
 
     assert update.status == "BOUND"
+    mock_docker_client.volumes.create.assert_not_called()
+    mock_docker_client.containers.run.assert_called_once()
+    assert mock_docker_client.containers.run.call_args.kwargs["command"] == ["0777", "/vol"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "existing_labels",
+    [
+        pytest.param({}, id="unlabeled"),
+        pytest.param(
+            volume_identity_labels("default", "weights", resource_scope="other-instance"),
+            id="other-resource-scope",
+        ),
+    ],
+)
+async def test_create_volume_refuses_init_chmod_on_volume_owned_by_another_scope(
+    docker_backend: DockerDeploymentBackend,
+    mock_docker_client: MagicMock,
+    existing_labels: dict[str, str],
+) -> None:
+    """The Docker volume name does not include the resource scope, so another platform instance
+    on the same daemon can own a volume with this name. It must not be chmod'ed or adopted.
+    """
+    existing = MagicMock(name="vol")
+    existing.attrs = {"Labels": existing_labels}
+    mock_docker_client.volumes.get.return_value = existing
+
+    update = await docker_backend.create_volume(
+        workspace="default",
+        name="weights",
+        size="40Gi",
+        access_modes=["ReadWriteOnce"],
+        backend_config={"docker": {"initChmod": "0777", "initImage": "docker.io/library/busybox"}},
+    )
+
+    assert update.status == "FAILED"
+    assert "not owned by this platform scope" in update.status_message
+    assert RESOURCE_SCOPE_LABEL in update.status_message
     mock_docker_client.volumes.create.assert_not_called()
     mock_docker_client.containers.run.assert_not_called()
 

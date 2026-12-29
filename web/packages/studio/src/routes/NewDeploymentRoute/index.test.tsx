@@ -29,7 +29,7 @@ describe('NewDeploymentRoute', () => {
 
   it('prefills the Workspace source from `?model=`', async () => {
     renderPage('/workspaces/default/deployments/~new?model=default%2Fmy-model');
-    expect(await screen.findByRole('radio', { name: /model/i })).toBeChecked();
+    expect(await screen.findByRole('radio', { name: /^Existing model/i })).toBeChecked();
   });
 
   /**
@@ -45,7 +45,7 @@ describe('NewDeploymentRoute', () => {
 
     await user.click(await screen.findByRole('radio', { name: 'HuggingFace' }));
     await user.click(await screen.findByRole('combobox', { name: /HuggingFace Secret/i }));
-    await user.click(await screen.findByRole('menuitem', { name: 'New Secret' }));
+    await user.click(await screen.findByRole('option', { name: 'New Secret' }));
 
     expect(await screen.findByText('Create Secret')).toBeInTheDocument();
     // Testing Library has no query for DOM structure, and structure is the whole point here.
@@ -59,7 +59,7 @@ describe('NewDeploymentRoute', () => {
 
     await user.click(await screen.findByRole('radio', { name: 'HuggingFace' }));
     await user.click(await screen.findByRole('combobox', { name: /HuggingFace Secret/i }));
-    await user.click(await screen.findByRole('menuitem', { name: 'New Secret' }));
+    await user.click(await screen.findByRole('option', { name: 'New Secret' }));
 
     // The page has its own "Name" field, so scope the modal's inputs to the dialog.
     const dialog = within(await screen.findByRole('dialog', { name: 'Create Secret' }));

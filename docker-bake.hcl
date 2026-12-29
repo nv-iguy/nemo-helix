@@ -36,7 +36,7 @@ variable "NHX_COLLECT_SOURCES" {
 }
 
 variable "NHX_PYTHON_IMAGE" {
-  default = "python:3.13.16-slim-trixie"
+  default = "python:3.13.18-slim-trixie"
 }
 
 variable "DISTROLESS_BASE_3_13" {
@@ -104,8 +104,15 @@ variable "BAKE_TAG" {
   default = "local"
 }
 
+# Registry tags may be SHAs. The release-branch dispatcher knows the intended
+# stable package version before the image is promoted. Local builds can also
+# use a stable BAKE_TAG without supplying the version twice.
+variable "NHX_PACKAGE_VERSION" {
+  default = ""
+}
+
 # Tag for a published nhx-python-base image. Bake builds that target from
-# NHX_PYTHON_IMAGE (currently python:3.13.16-slim-trixie); this SHA is not
+# NHX_PYTHON_IMAGE (currently python:3.13.18-slim-trixie); this SHA is not
 # wired as a FROM pin. Rebuild the target in CI after changing NHX_PYTHON_IMAGE.
 variable "BASE_TAG_PYTHON" {
   default = "658a648b8d821fbac9236bafad5c177b9af8789e"
@@ -113,14 +120,14 @@ variable "BASE_TAG_PYTHON" {
 
 # Pin for nhx-automodel-base.
 variable "BASE_TAG_AUTOMODEL" {
-  default = "658a648b8d821fbac9236bafad5c177b9af8789e"
+  default = "958640e03ca6cc987f66e19f3c5f7c9316745244"
 }
 
 # Pin for nhx-rl-base (prebuilt-base tag) + the NeMo-RL / NeMo-Gym source the base builds from.
 # Defaults point at the soluwalana/{RL,Gym} forks. If the RL fork's uv.lock and the Gym ref drift,
 # build with UV_SYNC_MODE= to relock.
 variable "BASE_TAG_RL" {
-  default = "658a648b8d821fbac9236bafad5c177b9af8789e"
+  default = "958640e03ca6cc987f66e19f3c5f7c9316745244"
 }
 variable "NEMO_RL_REPO" {
   default = "https://github.com/soluwalana/RL.git"
@@ -134,7 +141,7 @@ variable "NEMO_RL_REPO" {
 # RL pins Gym as a git submodule (-> soluwalana/Gym over https), so Gym rides in with the RL git ADD
 # - no separate Gym pin needed.
 variable "NEMO_RL_REF" {
-  default = "6014fd297b25165b71bb37a34247a19f0dc091d3" # soluwalana/RL nhx/rl-20261110
+  default = "a302cf6df854f69e9eeb770a21942a32e09d4f3c" # soluwalana/RL nhx/rl-20261110
 }
 variable "RL_BASE_CONTEXT" {
   default = ""
@@ -193,12 +200,12 @@ variable "CAUSAL_CONV1D_VERSION" {
 # Keep in sync with the magi_attention rev in Automodel's [tool.uv.sources]
 # (AUTOMODEL_COMMIT in docker/automodel/Dockerfile.nhx-automodel-base).
 variable "MAGI_ATTENTION_COMMIT" {
-  default = "d7ea8afd44c790b65fab68a04a6a0fdd5adbf182"
+  default = "2ed6ff5e2b0807325eff82e29617d7c57c662353"
 }
 
-# nvidia-nvshmem-cu13 that magi-attention-wheel builds against and nhx-automodel-base ships; the
-# wheel's RPATH points at it, so both targets take this one value. Keep in sync with the NVSHMEM
-# pin in Automodel's docker/Dockerfile.
+# nvidia-nvshmem-cu13 that magi-attention-wheel and nhx-automodel-base's DeepEP build against, and
+# that nhx-automodel-base ships; their RPATHs point at it, so both targets take this one value. Keep
+# in sync with the NVSHMEM pin in Automodel's docker/Dockerfile, which its deepep.patch targets.
 variable "NVSHMEM_VERSION" {
   default = "3.6.5"
 }
@@ -604,6 +611,8 @@ target "nhx-rl-training-smoke-test" {
 }
 
 # Base images for consolidated containers
+# Bake builds a target used as a context as its own build, so only its own cache settings apply:
+# without cache-to here, its OS package install re-runs in every image job.
 target "nhx-python-base" {
   target     = "nhx-python-base-builder"
   context    = "."
@@ -611,6 +620,21 @@ target "nhx-python-base" {
   args = {
     NHX_PYTHON_IMAGE = "${NHX_PYTHON_IMAGE}"
   }
+  cache-to   = maybe_registry_cache_to("nhx-python-base")
+  cache-from = maybe_registry_cache_from("nhx-python-base")
+  platforms  = get_platforms()
+}
+
+# Python, OS packages, uv and the base image's venv, with no input from the build context. The tasks
+# and API images install locked third-party packages on it so a registry-cache read can reuse them.
+target "nhx-python-deps-base" {
+  target     = "nhx-python-deps-base"
+  context    = "."
+  dockerfile = "docker/base/Dockerfile.nhx-python-base"
+  args = {
+    NHX_PYTHON_IMAGE = "${NHX_PYTHON_IMAGE}"
+  }
+  # Shares nhx-python-toolchain with nhx-python-base, so that target's cache covers the slow steps.
   cache-from = maybe_registry_cache_from("nhx-python-base")
   platforms  = get_platforms()
 }
@@ -669,11 +693,17 @@ target "nhx-studio-ui" {
   dockerfile = "docker/base/Dockerfile.nhx-studio-ui"
   platforms  = get_platforms()
   args = {
-    VITE_VERSION_SHA = CI_COMMIT_SHA
     DOCKERHUB_MIRROR = DOCKERHUB_MIRROR
   }
   cache-to   = maybe_registry_cache_to("nhx-studio-ui")
   cache-from = maybe_registry_cache_from("nhx-studio-ui")
+}
+
+target "nhx-plugin-ui" {
+  inherits   = ["nhx-studio-ui"]
+  target     = "plugin-artifacts"
+  cache-to   = maybe_registry_cache_to("nhx-plugin-ui")
+  cache-from = maybe_registry_cache_from("nhx-plugin-ui")
 }
 
 target "nhx-gpu-base" {
@@ -715,7 +745,10 @@ target "nhx-workspace" {
     nhx-python-base           = "target:nhx-python-base"
   }
   args = {
-    NHX_BASE = "nhx-python-base"
+    NHX_BASE            = "nhx-python-base"
+    BAKE_TAG            = BAKE_TAG
+    NHX_PACKAGE_VERSION = NHX_PACKAGE_VERSION
+    NHX_PYTHON_IMAGE    = NHX_PYTHON_IMAGE
   }
   platforms  = get_platforms()
 }
@@ -728,7 +761,10 @@ target "nhx-gpu-workspace" {
     nhx-gpu-base               = "target:nhx-gpu-base"
   }
   args = {
-    NHX_BASE = "nhx-gpu-base"
+    NHX_BASE            = "nhx-gpu-base"
+    BAKE_TAG            = BAKE_TAG
+    NHX_PACKAGE_VERSION = NHX_PACKAGE_VERSION
+    NHX_PYTHON_IMAGE    = NHX_PYTHON_IMAGE
   }
   platforms  = get_platforms()
 }
@@ -740,9 +776,11 @@ target "nhx-api-docker" {
   dockerfile = "docker/Dockerfile.nhx-api"
   contexts = {
     nhx-python-base           = "target:nhx-python-base"
+    nhx-python-deps-base      = "target:nhx-python-deps-base"
     nhx-workspace             = "target:nhx-workspace"
     nhx-jobs-launcher         = "target:nhx-jobs-launcher"
     nhx-studio-ui             = "target:nhx-studio-ui"
+    nhx-plugin-ui             = "target:nhx-plugin-ui"
     policy-wasm-artifacts     = "target:root-policy-wasm-artifacts"
     root-busybox              = "target:root-busybox"
     fastembed-cache           = FASTEMBED_CACHE_CONTEXT
@@ -767,9 +805,11 @@ target "nhx-agents-deepagents-e2e-docker" {
   dockerfile = "docker/Dockerfile.nhx-api"
   contexts = {
     nhx-python-base           = "target:nhx-python-base"
+    nhx-python-deps-base      = "target:nhx-python-deps-base"
     nhx-workspace             = "target:nhx-workspace"
     nhx-jobs-launcher         = "target:nhx-jobs-launcher"
     nhx-studio-ui             = "target:nhx-studio-ui"
+    nhx-plugin-ui             = "target:nhx-plugin-ui"
     policy-wasm-artifacts     = "target:root-policy-wasm-artifacts"
     root-busybox              = "target:root-busybox"
     fastembed-cache           = FASTEMBED_CACHE_CONTEXT
@@ -818,6 +858,7 @@ target "nhx-tasks-docker" {
   dockerfile = "docker/Dockerfile.nhx-tasks"
   contexts = {
     nhx-python-base           = "target:nhx-python-base"
+    nhx-python-deps-base      = "target:nhx-python-deps-base"
     nhx-workspace             = "target:nhx-workspace"
     root-busybox              = "target:root-busybox"
   }
@@ -839,6 +880,7 @@ target "nhx-tasks-smoke-test" {
   dockerfile = "docker/Dockerfile.nhx-tasks"
   contexts = {
     nhx-python-base           = "target:nhx-python-base"
+    nhx-python-deps-base      = "target:nhx-python-deps-base"
     nhx-workspace             = "target:nhx-workspace"
     root-busybox              = "target:root-busybox"
   }
@@ -861,6 +903,7 @@ target "nhx-tasks-openshell-docker" {
   dockerfile = "docker/Dockerfile.nhx-tasks"
   contexts = {
     nhx-python-base           = "target:nhx-python-base"
+    nhx-python-deps-base      = "target:nhx-python-deps-base"
     nhx-workspace             = "target:nhx-workspace"
     nhx-jobs-launcher         = "target:nhx-jobs-launcher"
     root-busybox              = "target:root-busybox"
@@ -1094,16 +1137,15 @@ target "nhx-kaniko-smoke-test" {
   platforms  = get_platforms()
 }
 
-# The self-contained agent installer an agent layer's build mounts (nemo-evals agent layers).
+# The self-contained agent installer an agent layer's build mounts (nemo-evals agent layers). No nhx-python-base
+# context: a target's platforms follow `*.platform` overrides, and every variant must build an installer per platform.
 target "nhx-agent-installer-docker" {
   target     = "runtime"
   context    = "."
   dockerfile = "docker/Dockerfile.nhx-agent-installer"
-  contexts = {
-    nhx-python-base = "target:nhx-python-base"
-  }
   args = {
     NHX_COLLECT_SOURCES = NHX_COLLECT_SOURCES
+    NHX_PYTHON_IMAGE    = NHX_PYTHON_IMAGE
   }
   cache-to   = maybe_registry_cache_to("nhx-agent-installer")
   cache-from = maybe_registry_cache_from("nhx-agent-installer")
@@ -1116,11 +1158,9 @@ target "nhx-agent-installer-smoke-test" {
   target     = "smoke-test"
   context    = "."
   dockerfile = "docker/Dockerfile.nhx-agent-installer"
-  contexts = {
-    nhx-python-base = "target:nhx-python-base"
-  }
   args = {
     NHX_COLLECT_SOURCES = NHX_COLLECT_SOURCES
+    NHX_PYTHON_IMAGE    = NHX_PYTHON_IMAGE
   }
   cache-from = maybe_registry_cache_from("nhx-agent-installer")
   output     = ["type=cacheonly"]
@@ -1299,20 +1339,6 @@ target "root-golang-base" {
   platforms  = get_platforms()
 }
 
-target "root-golang-base-1-24" {
-  target     = "root-golang-base-1-24"
-  context    = "."
-  dockerfile = "docker/Dockerfile.bake"
-  platforms  = get_platforms()
-}
-
-target "root-golang-base-1-25" {
-  target     = "root-golang-base-1-25"
-  context    = "."
-  dockerfile = "docker/Dockerfile.bake"
-  platforms  = get_platforms()
-}
-
 target "root-golang-artifacts" {
   target     = "root-golang-artifacts"
   context    = "."
@@ -1320,11 +1346,25 @@ target "root-golang-artifacts" {
   platforms  = get_platforms()
 }
 
+# Seconds for the policy WASM build's OPA download, per attempt and with retries; empty keeps the script's 30 and 45.
+# Raise them on a slow link: OPA_DOWNLOAD_MAX_TIME=180 OPA_DOWNLOAD_RETRY_MAX_TIME=240 make docker-load ...
+variable "OPA_DOWNLOAD_MAX_TIME" {
+  default = ""
+}
+
+variable "OPA_DOWNLOAD_RETRY_MAX_TIME" {
+  default = ""
+}
+
 # Auth policy WASM bundle (built from Rego during container build; multi-arch).
 target "root-policy-wasm-artifacts" {
   target     = "root-policy-wasm-artifacts"
   context    = "."
   dockerfile = "docker/base/Dockerfile.policy-wasm"
+  args = {
+    OPA_DOWNLOAD_MAX_TIME       = OPA_DOWNLOAD_MAX_TIME
+    OPA_DOWNLOAD_RETRY_MAX_TIME = OPA_DOWNLOAD_RETRY_MAX_TIME
+  }
   platforms  = get_platforms()
 }
 
@@ -1463,7 +1503,7 @@ target "nhx-unsloth-training" {
 target "nhx-guardrails-callout-test" {
   target = "test"
   contexts = {
-    root-golang-base = "target:root-golang-base-1-25"
+    root-golang-base = "target:root-golang-base"
   }
   cache-from      = maybe_registry_cache_from("nhx-guardrails-callout")
   context         = "services/guardrails/callouts"
@@ -1475,7 +1515,7 @@ target "nhx-guardrails-callout-test" {
 target "nhx-guardrails-callout-docker" {
   target = "docker"
   contexts = {
-    root-golang-base = "target:root-golang-base-1-25"
+    root-golang-base = "target:root-golang-base"
   }
   context    = "services/guardrails/callouts"
   dockerfile = "../../../docker/dockerfiles/services/guardrails/callouts/Dockerfile.bake"
@@ -1491,7 +1531,7 @@ target "nhx-guardrails-callout-docker" {
 target "nhx-guardrails-callout-mock-llm" {
   target = "mock-llm"
   contexts = {
-    root-golang-base = "target:root-golang-base-1-25"
+    root-golang-base = "target:root-golang-base"
   }
   context    = "services/guardrails/callouts"
   dockerfile = "../../../docker/dockerfiles/services/guardrails/callouts/Dockerfile.bake"

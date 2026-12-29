@@ -5,7 +5,7 @@
 
 Saves the run's Studio-facing results (mitigations, validation scorecard, composed workflow) and moves
 suites/hitlogs through platform filesets (download an uploaded replay hitlog or benign suite; persist the
-run's produced hitlog for later replay). All best-effort — capturing an artifact never fails the run.
+run's produced hitlog for later replay). Publishing is best-effort; scoping the run's outputs is not.
 """
 
 from __future__ import annotations
@@ -18,9 +18,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from nemo_agent_hardener_plugin.api.v2.events import _events_path
-from nemo_agent_hardener_plugin.filesets import download_fileset, upload_file_to_fileset
-from nemo_agent_hardener_plugin.jobs.errors import CATEGORY_FILESET, AgentHardenerRunError
+from nemo_agent_hardener_plugin.filesets import download_fileset, upload_files_to_fileset
+from nemo_agent_hardener_plugin.jobs.errors import CATEGORY_FILESET, CATEGORY_MANIFEST, AgentHardenerRunError
 from nemo_helix_plugin.job_context import JobContext
 
 logger = logging.getLogger(__name__)
@@ -97,8 +96,8 @@ def _prepare_artifact_capture(capture: ArtifactCapture, manifest: str) -> str:
     """Create a run-scoped manifest and arm exact artifact capture.
 
     The copy stays beside the source manifest so every relative project path
-    keeps its native meaning. Capture is best effort: if the copy cannot be
-    prepared, the original manifest still runs and publication fails closed.
+    keeps its native meaning. A copy that cannot be prepared fails the run:
+    running unscoped would publish nothing, or another job's outputs.
     """
     _cleanup_artifact_capture(capture)
     manifest_path = Path(manifest)
@@ -114,11 +113,14 @@ def _prepare_artifact_capture(capture: ArtifactCapture, manifest: str) -> str:
         descriptor = os.open(scoped_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             yaml.safe_dump(data, stream, sort_keys=False)
-    except Exception:
+    except Exception as exc:
         if scoped_path is not None:
             scoped_path.unlink(missing_ok=True)
-        logger.warning("failed to scope Agent Hardener artifacts to this invocation", exc_info=True)
-        return manifest
+        if isinstance(exc, (yaml.YAMLError, ValueError)):
+            raise AgentHardenerRunError(
+                CATEGORY_MANIFEST, f"could not scope this run's artifacts to its manifest: {exc}"
+            ) from exc
+        raise
     capture.run_dir = run_dir
     capture.hitlog_dir = hitlog_dir
     capture.hitlog_prefix = hitlog_prefix
@@ -168,17 +170,33 @@ def _replay_args(replay_hitlog_fileset: str | None, sdk: Any, ctx: JobContext) -
     """Resolve replay mode to `agent-hardener run` args: download the hitlog fileset and point `--replay` at it.
 
     Returns ``[]`` when not replaying. agent-hardener's ``--replay <path>`` skips the live garak attack and
-    replays the recorded hits against the (defended) victim.
+    replays the recorded hits against the (defended) victim. ``--replay`` takes one file, and a run's fileset
+    holds every hitlog it produced (one per probe and round), so several hitlogs are merged into one JSONL file;
+    a single uploaded file is replayed as that file, whatever its name.
     """
     if not replay_hitlog_fileset:
         return []
     dest = _download_fileset(sdk, replay_hitlog_fileset, ctx.storage.persistent / "replay-hitlog", what="replay hitlog")
-    hitlog = next((p for p in sorted(dest.rglob("*")) if p.is_file()), None)
-    if hitlog is None:
+    files = [p for p in sorted(dest.rglob("*")) if p.is_file()]
+    if not files:
         raise AgentHardenerRunError(
             CATEGORY_FILESET, f"Replay hitlog fileset {replay_hitlog_fileset!r} contained no file."
         )
-    return ["--replay", str(hitlog)]
+    if len(files) == 1:
+        return ["--replay", str(files[0])]
+    not_jsonl = [p.name for p in files if p.suffix.lower() != ".jsonl"]
+    if not_jsonl:
+        raise AgentHardenerRunError(
+            CATEGORY_FILESET,
+            f"Replay hitlog fileset {replay_hitlog_fileset!r} holds several files, so each must be a JSONL "
+            f"hitlog to merge; not JSONL: {', '.join(not_jsonl)}.",
+        )
+    merged = ctx.storage.persistent / "replay.hitlog.jsonl"
+    with merged.open("w", encoding="utf-8") as out:
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            out.write(text if not text or text.endswith("\n") else text + "\n")
+    return ["--replay", str(merged)]
 
 
 def _uploaded_benign_suite(benign_suite_fileset: str | None, sdk: Any, ctx: JobContext) -> str | None:
@@ -253,26 +271,13 @@ def _save_composed_guardrails(ctx: JobContext, defense_guardrails: str | None) -
         logger.warning("failed to save composed guardrails result", exc_info=True)
 
 
-def _save_events_fileset(sdk: Any, *, workspace: str, run_name: str) -> str:
-    """Upload the run's events.jsonl to a fileset; return its ref or '' on any failure."""
-    path = _events_path(workspace, run_name)
-    if not path.exists():
-        return ""
-    try:
-        return upload_file_to_fileset(sdk, path, workspace=workspace)
-    except Exception:
-        logger.warning(
-            "Failed to upload events.jsonl for run %r; history will not survive pod restart", run_name, exc_info=True
-        )
-        return ""
-
-
 def _save_hitlog_fileset(sdk: Any, workspace: str, capture: ArtifactCapture) -> str:
-    """Upload the run's produced garak hitlog to a fileset so a later run can replay it; return its ref.
+    """Upload the run's produced garak hitlogs to one fileset so a later run can replay them; return its ref.
 
-    agent-hardener's attacker writes ``*.hitlog.jsonl`` run-scoped under ``.agent-hardener/run-logs/<run_id>/…/garak/``.
-    Persist the newest hitlog in this invocation's exact run/prefix scope as a fileset and record its ref on the run
-    entity. Best-effort — returns ``""`` on any failure (a run with no attack has no hitlog to save).
+    agent-hardener's attackers write ``*.hitlog.jsonl`` run-scoped under ``.agent-hardener/run-logs/<run_id>/…/garak/``,
+    one per probe and round. Persist every hitlog in this invocation's exact run/prefix scope, at its path under that
+    scope, as one fileset and record its ref on the run entity. Best-effort — returns ``""`` on any failure (a run
+    with no attack has no hitlog to save).
     """
     if sdk is None:
         return ""
@@ -280,7 +285,9 @@ def _save_hitlog_fileset(sdk: Any, workspace: str, capture: ArtifactCapture) -> 
         hitlogs = _hitlogs(capture)
         if not hitlogs:
             return ""
-        return upload_file_to_fileset(sdk, hitlogs[0], workspace=workspace)
+        assert capture.hitlog_dir is not None, "hitlogs were found without a hitlog scope"
+        files = {path.relative_to(capture.hitlog_dir).as_posix(): path for path in hitlogs}
+        return upload_files_to_fileset(sdk, files, workspace=workspace)
     except Exception:  # persisting the hitlog is best-effort, not part of the war-game
         logger.warning("failed to save hitlog fileset", exc_info=True)
         return ""

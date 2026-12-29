@@ -63,6 +63,11 @@ _INTENTIONAL_OMISSIONS = {
     # and an exact-match shorthand kept for older callers.
     ("list", "filter_str"),
     ("list", "filter_obj"),
+    # Model-level stores do not expose raw records or perform client-side decoding.
+    ("list", "on_decode_error"),
+    # Listing several workspaces with name precedence serves platform services, not plugin stores.
+    ("list", "workspaces"),
+    ("list", "distinct_on"),
 }
 
 

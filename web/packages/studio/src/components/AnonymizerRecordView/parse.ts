@@ -4,6 +4,7 @@
 import type {
   AnonymizerEntity,
   AnonymizerRecord,
+  EntityDisposition,
   EntityReplacement,
   TextSegment,
 } from '@studio/components/AnonymizerRecordView/types';
@@ -12,6 +13,7 @@ import { asRecord } from '@studio/util/guards';
 export const DETECTED_ENTITIES_COLUMN = '_detected_entities';
 export const FINAL_ENTITIES_COLUMN = 'final_entities';
 export const REPLACEMENT_MAP_COLUMN = '_replacement_map';
+export const SENSITIVITY_DISPOSITION_COLUMN = '_sensitivity_disposition';
 
 /** Rewrite writes `<column>_rewritten`; the replace strategies write `<column>_replaced`. */
 export const REWRITTEN_SUFFIX = '_rewritten';
@@ -19,8 +21,10 @@ export const REPLACED_SUFFIX = '_replaced';
 export const OUTPUT_SUFFIXES = [REWRITTEN_SUFFIX, REPLACED_SUFFIX] as const;
 
 /** Trace cells arrive either already decoded or as a JSON string, depending on the writer. */
-const decodeCell = (value: unknown): unknown => {
-  if (typeof value !== 'string') return value;
+export const decodeCell = (value: unknown): unknown => {
+  if (typeof value !== 'string') {
+    return value;
+  }
   try {
     return JSON.parse(value) as unknown;
   } catch {
@@ -29,16 +33,22 @@ const decodeCell = (value: unknown): unknown => {
 };
 
 /** The job artifact persists these columns as a bare array; the live preview wraps them. */
-const wrappedList = (cell: unknown, key: string): unknown[] => {
+export const wrappedList = (cell: unknown, key: string): unknown[] => {
   const decoded = decodeCell(cell);
-  if (Array.isArray(decoded)) return decoded;
+  if (Array.isArray(decoded)) {
+    return decoded;
+  }
   const entries = asRecord(decoded)?.[key];
   return Array.isArray(entries) ? entries : [];
 };
 
+const asText = (value: unknown): string => (typeof value === 'string' ? value : '');
+
 const toEntity = (entry: unknown): AnonymizerEntity | undefined => {
   const row = asRecord(entry);
-  if (!row) return undefined;
+  if (!row) {
+    return undefined;
+  }
   const { value, label, start_position: start, end_position: end } = row;
   if (typeof label !== 'string' || typeof start !== 'number' || typeof end !== 'number') {
     return undefined;
@@ -63,6 +73,23 @@ export const parseReplacements = (cell: unknown): EntityReplacement[] =>
       : [];
   });
 
+export const parseDispositions = (cell: unknown): EntityDisposition[] =>
+  wrappedList(cell, 'sensitivity_disposition').flatMap((entry) => {
+    const row = asRecord(entry);
+    if (!row || typeof row.entity_value !== 'string') {
+      return [];
+    }
+    return [
+      {
+        value: row.entity_value,
+        label: asText(row.entity_label),
+        sensitivity: asText(row.sensitivity),
+        protection: asText(row.protection_method_suggestion),
+        reason: asText(row.low_sensitivity_reason) || asText(row.protection_reason),
+      },
+    ];
+  });
+
 const byPosition = (a: AnonymizerEntity, b: AnonymizerEntity): number =>
   a.start - b.start || a.end - b.end;
 
@@ -73,7 +100,9 @@ export const toUtf16Offsets = (
   text: string,
   entities: readonly AnonymizerEntity[]
 ): readonly AnonymizerEntity[] => {
-  if (!entities.length || !SURROGATE_PAIR.test(text)) return entities;
+  if (!entities.length || !SURROGATE_PAIR.test(text)) {
+    return entities;
+  }
 
   const unitForCodePoint: number[] = [];
   for (let index = 0; index < text.length; ) {
@@ -92,17 +121,25 @@ export const toUtf16Offsets = (
 };
 
 export const toSegments = (text: string, entities: readonly AnonymizerEntity[]): TextSegment[] => {
-  if (!entities.length) return text ? [{ text }] : [];
+  if (!entities.length) {
+    return text ? [{ text }] : [];
+  }
 
   const segments: TextSegment[] = [];
   let cursor = 0;
   for (const entity of [...entities].sort(byPosition)) {
-    if (entity.start < cursor || entity.end <= entity.start || entity.end > text.length) continue;
-    if (entity.start > cursor) segments.push({ text: text.slice(cursor, entity.start) });
+    if (entity.start < cursor || entity.end <= entity.start || entity.end > text.length) {
+      continue;
+    }
+    if (entity.start > cursor) {
+      segments.push({ text: text.slice(cursor, entity.start) });
+    }
     segments.push({ text: text.slice(entity.start, entity.end), label: entity.label });
     cursor = entity.end;
   }
-  if (cursor < text.length) segments.push({ text: text.slice(cursor) });
+  if (cursor < text.length) {
+    segments.push({ text: text.slice(cursor) });
+  }
   return segments;
 };
 
@@ -147,8 +184,12 @@ const resolveSynthetic = (entity: AnonymizerEntity, lookups: SyntheticLookups): 
 
 /** Text between entities is untouched, so the gap since the last match predicts this one. */
 const locate = (text: string, needle: string, expected: number, searchFrom: number): number => {
-  if (!needle) return -1;
-  if (expected >= searchFrom && text.startsWith(needle, expected)) return expected;
+  if (!needle) {
+    return -1;
+  }
+  if (expected >= searchFrom && text.startsWith(needle, expected)) {
+    return expected;
+  }
   return text.indexOf(needle, searchFrom);
 };
 
@@ -166,7 +207,9 @@ export const buildReplacedEntities = (
 
   for (const entity of [...originalEntities].sort(byPosition)) {
     const { start, end, label } = entity;
-    if (start < originalCursor || end <= start || end > originalText.length) continue;
+    if (start < originalCursor || end <= start || end > originalText.length) {
+      continue;
+    }
 
     const expected = searchFrom + (start - originalCursor);
     const originalSpan = originalText.slice(start, end);
@@ -174,11 +217,15 @@ export const buildReplacedEntities = (
     let position = locate(replacedText, synthetic, expected, searchFrom);
     if (position < 0 && synthetic !== originalSpan) {
       position = locate(replacedText, originalSpan, expected, searchFrom);
-      if (position >= 0) synthetic = originalSpan;
+      if (position >= 0) {
+        synthetic = originalSpan;
+      }
     }
 
     originalCursor = end;
-    if (position < 0) continue;
+    if (position < 0) {
+      continue;
+    }
 
     replaced.push({
       value: replacedText.slice(position, position + synthetic.length),
@@ -201,7 +248,9 @@ const entitiesByCaseInsensitiveSearch = (
 ): AnonymizerEntity[] =>
   replacements
     .flatMap(({ original, label }) => {
-      if (!original || !label) return [];
+      if (!original || !label) {
+        return [];
+      }
       return [...text.matchAll(new RegExp(escapeRegExp(original), 'gi'))].map((match) => ({
         value: match[0],
         label,
@@ -217,7 +266,9 @@ const entitiesBySyntheticSearch = (
 ): AnonymizerEntity[] =>
   replacements
     .flatMap(({ synthetic, label }) => {
-      if (!synthetic || !label) return [];
+      if (!synthetic || !label) {
+        return [];
+      }
       return [...text.matchAll(new RegExp(escapeRegExp(synthetic), 'g'))].map((match) => ({
         value: synthetic,
         label,
@@ -226,8 +277,6 @@ const entitiesBySyntheticSearch = (
       }));
     })
     .sort(byPosition);
-
-const asText = (value: unknown): string => (typeof value === 'string' ? value : '');
 
 export const outputColumn = (
   row: Record<string, unknown>,
@@ -264,5 +313,6 @@ export const buildAnonymizerRecord = (
     originalSegments: toSegments(original, originalEntities),
     replacedSegments: toSegments(replaced, replacedEntities),
     replacements,
+    dispositions: parseDispositions(row[SENSITIVITY_DISPOSITION_COLUMN]),
   };
 };

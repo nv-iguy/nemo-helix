@@ -15,7 +15,6 @@ import type {
   FilesetPickerPurpose,
   FilesetSelectionError,
 } from '@nemo/common/src/components/FilesetPicker/types';
-import { TextInputSpinner } from '@nemo/common/src/components/form/TextInputSpinner';
 import { getEntityReference, getPartsFromReference } from '@nemo/common/src/namedEntity';
 import { Add } from '@nemo/icons/icons';
 import type { FilesetOutput } from '@nemo/sdk/generated/platform/schema';
@@ -44,6 +43,24 @@ export interface FilesetComboboxProps {
   id?: string;
   'aria-label'?: string;
 }
+
+const getEmptyMessage = ({
+  isError,
+  search,
+  noun,
+}: {
+  isError: boolean;
+  search: string;
+  noun: FilesetPickerNoun;
+}): string => {
+  if (isError) {
+    return `Couldn't load ${noun.many}`;
+  }
+  if (search) {
+    return `No ${noun.many} match "${search}" — try a different name`;
+  }
+  return `No ${noun.many} in this workspace yet`;
+};
 
 export const FilesetCombobox: FC<FilesetComboboxProps> = ({
   workspace,
@@ -84,7 +101,9 @@ export const FilesetCombobox: FC<FilesetComboboxProps> = ({
   const pickedMatches = picked && getEntityReference(picked) === value ? picked : null;
   const { workspace: valueWorkspace, name: valueName } = getPartsFromReference(value ?? '');
   // Keep showing the selection while a search hides it.
-  if (loaded && loaded !== picked) setPicked(loaded);
+  if (loaded && loaded !== picked) {
+    setPicked(loaded);
+  }
 
   // Look the selection up when the results don't contain it. A search hiding an already-known
   // selection is not a reason to refetch; a refreshed list that dropped it is.
@@ -112,13 +131,7 @@ export const FilesetCombobox: FC<FilesetComboboxProps> = ({
 
   const showPurpose = Array.isArray(purpose) && purpose.length > 1;
 
-  const emptyMessage = isError
-    ? `Couldn't load ${noun.many}`
-    : isLoading
-      ? `Loading ${noun.many}…`
-      : search
-        ? `No ${noun.many} match "${search}" — try a different name`
-        : `No ${noun.many} in this workspace yet`;
+  const emptyMessage = getEmptyMessage({ isError, search, noun });
 
   const items = useMemo<ComboboxEntry[]>(() => {
     const results: ComboboxEntry[] = filesets.map((fileset) => ({
@@ -212,7 +225,9 @@ export const FilesetCombobox: FC<FilesetComboboxProps> = ({
       onRequestNew?.();
       return;
     }
-    if (next === EMPTY_MESSAGE_VALUE) return;
+    if (next === EMPTY_MESSAGE_VALUE) {
+      return;
+    }
     if (!next) {
       setPicked(null);
       onChange(null);
@@ -248,13 +263,14 @@ export const FilesetCombobox: FC<FilesetComboboxProps> = ({
       }}
       filterMatchFn="disable"
       onScrollToBottom={() => void loadMore()}
+      loading={isLoading || isLoadingMore}
+      slotLoading={`Loading ${noun.many}…`}
       emptyStateMessage={emptyMessage}
       placeholder={`Search ${noun.many}…`}
       dismissible
       disabled={disabled}
       status={status}
       slotStart={selected ? <FilesetStorageIcon fileset={selected} /> : undefined}
-      slotEnd={isLoading || isLoadingMore ? <TextInputSpinner /> : undefined}
     />
   );
 };

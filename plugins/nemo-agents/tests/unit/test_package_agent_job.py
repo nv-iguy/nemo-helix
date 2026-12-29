@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import yaml
+from nemo_agents_plugin.container.template import UNRESOLVED_CONTRACT_VERSION, WHEEL_ENV, WHEEL_LATEST
 from nemo_agents_plugin.entities import NAT_WORKFLOW_CONFIG_FORMAT, NEMO_AGENTS_SPEC_CONFIG_FORMAT, Agent
 from nemo_agents_plugin.jobs.package_agent import (
     PACKAGE_RESULT_NAME,
@@ -30,6 +31,7 @@ from nemo_helix_plugin.jobs.execution_profiles import (
     DockerJobExecutionProfile,
     DockerJobExecutionProfileConfig,
     SubprocessJobExecutionProfile,
+    SubprocessJobExecutionProfileConfig,
 )
 from nemo_helix_plugin.refs import FilesetRef
 from packaging.requirements import Requirement
@@ -205,7 +207,16 @@ class TestToSpec:
         assert (spec.tag, spec.allow_root, spec.python_version) == ("custom:1.0", True, "3.12")
 
 
+_DEV_VERSION = "0.12.0.post12.dev0+21de6cd5c8"
+
+
 class TestCompile:
+    @pytest.fixture(autouse=True)
+    def _released_contract(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(WHEEL_ENV, raising=False)
+        monkeypatch.delenv("NEMO_AGENTS_ALLOW_UNPUBLISHED_CONTRACT_VERSION", raising=False)
+        monkeypatch.setattr("nemo_agents_plugin.container.template.get_contract_version", lambda: "0.12.0")
+
     async def _compile(self, **kwargs: Any) -> Any:
         return await PackageAgentJob.compile(
             workspace="default",
@@ -274,6 +285,62 @@ class TestCompile:
         error = NemoResponseValidationError(httpx.Response(200, json=[{"backend": "unknown"}]), ValueError("bad"))
         with _patch_profiles(error):
             with pytest.raises(NemoResponseValidationError):
+                await self._compile()
+
+    async def test_dev_contract_without_a_wheel_fails_at_submit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("nemo_agents_plugin.container.template.get_contract_version", lambda: _DEV_VERSION)
+        with _patch_profiles([_subprocess_profile()]):
+            with pytest.raises(HelixJobCompilationError, match=r"unreleased nemo-helix \(0\.12\.0\.post12"):
+                await self._compile()
+
+    @pytest.mark.parametrize("host_version", [_DEV_VERSION, "0.0.0"])
+    async def test_dev_contract_with_a_wheel_compiles(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, host_version: str
+    ) -> None:
+        monkeypatch.setattr("nemo_agents_plugin.container.template.get_contract_version", lambda: host_version)
+        monkeypatch.setenv(WHEEL_ENV, str(tmp_path / "nemo_helix-0.12.0-py3-none-any.whl"))
+        with _patch_profiles([_subprocess_profile()]):
+            await self._compile()
+
+    @pytest.mark.parametrize(
+        "profile_env",
+        [
+            {WHEEL_ENV: "/dist/nemo_helix-0.12.0-py3-none-any.whl"},
+            {"NEMO_AGENTS_ALLOW_UNPUBLISHED_CONTRACT_VERSION": "1"},
+        ],
+    )
+    async def test_dev_contract_honors_the_profile_env(
+        self, monkeypatch: pytest.MonkeyPatch, profile_env: dict
+    ) -> None:
+        monkeypatch.setattr("nemo_agents_plugin.container.template.get_contract_version", lambda: _DEV_VERSION)
+        profile = SubprocessJobExecutionProfile(
+            profile="default", config=SubprocessJobExecutionProfileConfig(env=profile_env)
+        )
+        with _patch_profiles([profile]):
+            await self._compile()
+
+    async def test_host_unpublished_opt_out_is_not_honored(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("nemo_agents_plugin.container.template.get_contract_version", lambda: _DEV_VERSION)
+        monkeypatch.setenv("NEMO_AGENTS_ALLOW_UNPUBLISHED_CONTRACT_VERSION", "1")
+        with _patch_profiles([_subprocess_profile()]):
+            with pytest.raises(HelixJobCompilationError, match="unreleased nemo-helix"):
+                await self._compile()
+
+    async def test_unresolved_contract_fails_at_submit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "nemo_agents_plugin.container.template.get_contract_version", lambda: UNRESOLVED_CONTRACT_VERSION
+        )
+        with _patch_profiles([_subprocess_profile()]):
+            with pytest.raises(HelixJobCompilationError, match="can't determine its installed nemo-helix version"):
+                await self._compile()
+
+    async def test_latest_without_a_built_wheel_fails_at_submit(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr("nemo_agents_plugin.container.builder._source_checkout_dist_dir", lambda: tmp_path / "dist")
+        monkeypatch.setenv(WHEEL_ENV, WHEEL_LATEST)
+        with _patch_profiles([_subprocess_profile()]):
+            with pytest.raises(HelixJobCompilationError, match="wheel configured for image builds is missing"):
                 await self._compile()
 
     async def test_missing_sdk_does_not_promise_a_retry(self) -> None:
@@ -438,6 +505,7 @@ class TestRun:
 
         def _build(agent_config_path: Path, **kwargs: Any) -> str:
             captured["namespace"] = kwargs["tag_namespace"]
+            captured["cache_scope"] = kwargs["cache_scope"]
             captured["tag"] = kwargs["tag"]
             resolved = kwargs["tag"] or "derived:1.0"
             return f"{kwargs['tag_namespace']}/{resolved}"
@@ -453,6 +521,7 @@ class TestRun:
             )
 
         assert captured["namespace"] == "nemo-agents/default"
+        assert captured["cache_scope"] == "default"
         assert result["image"] == expected
 
     def test_build_failure_propagates(self) -> None:
@@ -867,3 +936,78 @@ class TestPushTagWorkspaceScoping:
         )
 
         assert spec.push_tag == "nvcr.io/my-org/renamed:2.0"
+
+
+class TestBaseImageWorkspaceScoping:
+    @pytest.mark.parametrize(
+        "base_image_url",
+        [
+            "nemo-agents/other/base",
+            "nemo-agents/default",
+            "docker.io/nemo-agents/other/base",
+            "index.docker.io/nemo-agents/other/base",
+            "nvcr.io/nemo-agents/other/base",
+            "registry.example.com/org/nemo-agents/other/base",
+            "localhost:5000/nemo-agents/other/base",
+            "registry.example.com/org/nemo-agents",
+        ],
+    )
+    def test_base_image_under_another_workspace_is_rejected(self, base_image_url: str) -> None:
+        with pytest.raises(ValidationError, match="under another workspace's 'nemo-agents/' namespace"):
+            PackageAgentSpec(
+                agent="my-agent", workspace="default", agent_config=FABRIC_CONFIG, base_image_url=base_image_url
+            )
+
+    @pytest.mark.parametrize(
+        "base_image_url",
+        [
+            "nemo-agents/default/base",
+            "docker.io/nemo-agents/default/base",
+            "registry.example.com/org/nemo-agents/default/base",
+            "nemo-agents/default/nemo-agents",
+            "nvcr.io/nvidia/base/ubuntu",
+            "ubuntu",
+        ],
+    )
+    def test_own_or_external_base_image_is_accepted(self, base_image_url: str) -> None:
+        spec = PackageAgentSpec(
+            agent="my-agent", workspace="default", agent_config=FABRIC_CONFIG, base_image_url=base_image_url
+        )
+
+        assert spec.base_image_url == base_image_url
+
+    @pytest.mark.parametrize(
+        ("base_image_url", "accepted"),
+        [
+            ("nemo-agents/nemo-agents/base", True),
+            ("reg.io/nemo-agents/nemo-agents/base", True),
+            ("nemo-agents/nemo-agents/nemo-agents", True),
+            ("nemo-agents/nemo-agents", False),
+            ("nemo-agents/other/base", False),
+        ],
+    )
+    def test_workspace_named_like_the_namespace(self, base_image_url: str, accepted: bool) -> None:
+        def build() -> PackageAgentSpec:
+            return PackageAgentSpec(
+                agent="my-agent", workspace="nemo-agents", agent_config=FABRIC_CONFIG, base_image_url=base_image_url
+            )
+
+        if accepted:
+            assert build().base_image_url == base_image_url
+        else:
+            with pytest.raises(ValidationError, match="under another workspace's 'nemo-agents/' namespace"):
+                build()
+
+    def test_stored_spec_with_foreign_base_image_does_not_build(self) -> None:
+        stored = {
+            **PackageAgentSpec(agent="my-agent", workspace="default", agent_config=FABRIC_CONFIG).model_dump(
+                mode="json"
+            ),
+            "base_image_url": "registry.example.com/org/nemo-agents/other/base",
+        }
+
+        with patch("nemo_agents_plugin.container.builder.build_fabric_agent_image") as build:
+            with pytest.raises(ValidationError, match="under another workspace's 'nemo-agents/' namespace"):
+                PackageAgentJob().run(stored)
+
+        build.assert_not_called()

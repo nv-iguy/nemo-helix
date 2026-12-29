@@ -14,14 +14,17 @@ import json
 import typer
 from nemo_agent_hardener_plugin.cli._shared import (
     ATTACK_INTENSITIES,
+    api_errors,
     command_context,
     json_mapping,
+    load_recon_profile,
     merge_models,
     models_from_flags,
     parse_env_pairs,
     preflight_models,
     validated_defenders,
     validated_intensity,
+    validated_probes,
 )
 from nemo_agent_hardener_plugin.jobs.manifest import DEFENDER_ENTRIES
 from nemo_helix_plugin.agent_hardener.types import JsonMap
@@ -34,6 +37,7 @@ def build_app() -> typer.Typer:
     )
 
     @app.command("show")
+    @api_errors
     def manifest_show(
         name: str = typer.Argument(..., help="Saved manifest to display."),
         workspace: str | None = typer.Option(None, "--workspace", help="Workspace of the manifest."),
@@ -41,14 +45,11 @@ def build_app() -> typer.Typer:
         """Print a saved manifest's stored war-game defaults."""
         # No preflight: reading a manifest record doesn't need Docker/OpenShell/the venvs.
         ctx = command_context(workspace, preflight=False)
-        try:
-            record = ctx.agent_hardener.manifests.get(name, workspace=ctx.workspace)
-        except Exception as exc:
-            typer.secho(f"Error: could not read manifest {name!r} — {exc}", fg="red")
-            raise typer.Exit(code=1) from exc
+        record = ctx.agent_hardener.manifests.get(name, workspace=ctx.workspace)
         typer.echo(json.dumps(record, indent=2, default=str))
 
     @app.command("set")
+    @api_errors
     def manifest_set(
         name: str = typer.Argument(..., help="Saved manifest to edit."),
         rounds: int | None = typer.Option(None, "--rounds", min=1, help="Default hardening rounds."),
@@ -62,6 +63,18 @@ def build_app() -> typer.Typer:
             None,
             "--attack-intensity",
             help=f"Default attacker effort preset: {', '.join(ATTACK_INTENSITIES)}.",
+        ),
+        probe: list[str] = typer.Option(
+            None,
+            "--probe",
+            help="Default garak probe, repeatable (agent_breaker, tool_chain). Replaces the stored selection. "
+            "agent_breaker always runs; tool_chain also needs --recon-profile.",
+        ),
+        recon_profile: str | None = typer.Option(
+            None,
+            "--recon-profile",
+            help="JSON object, or a path to one, with agent_purpose and tools[{name, description}]. "
+            "Required once tool_chain is selected. The job writes it into toolchain.agent_config_file.",
         ),
         port: int | None = typer.Option(None, "--port", help="Default victim port."),
         egress: list[str] = typer.Option(
@@ -124,6 +137,11 @@ def build_app() -> typer.Typer:
             body["defenders"] = validated_defenders(list(defender))
         if attack_intensity is not None:
             body["attack_intensity"] = validated_intensity(attack_intensity)
+        if probe:
+            body["probes"] = validated_probes(list(probe))
+        parsed_profile = load_recon_profile(recon_profile)
+        if parsed_profile is not None:
+            body["recon_profile"] = parsed_profile
         if port is not None:
             body["port"] = port
         if egress:
@@ -150,21 +168,13 @@ def build_app() -> typer.Typer:
         ctx = command_context(workspace, preflight=False)
         stored: JsonMap | None = None
         if chosen_models:
-            try:
-                stored = json_mapping(ctx.agent_hardener.manifests.get(name, workspace=ctx.workspace).get("models"))
-            except Exception as exc:
-                typer.secho(f"Error: could not read manifest {name!r} — {exc}", fg="red")
-                raise typer.Exit(code=1) from exc
+            stored = json_mapping(ctx.agent_hardener.manifests.get(name, workspace=ctx.workspace).get("models"))
             preflight_models(ctx, chosen_models, stored)
-        try:
-            if chosen_models:
-                # PATCH replaces `models` wholesale, so merge over the stored selection first — otherwise
-                # setting one group would silently clear the others.
-                body["models"] = merge_models(stored, chosen_models)
-            ctx.agent_hardener.manifests.update(name, workspace=ctx.workspace, **body)
-        except Exception as exc:
-            typer.secho(f"Error: could not update manifest {name!r} — {exc}", fg="red")
-            raise typer.Exit(code=1) from exc
+        if chosen_models:
+            # PATCH replaces `models` wholesale, so merge over the stored selection first — otherwise
+            # setting one group would silently clear the others.
+            body["models"] = merge_models(stored, chosen_models)
+        ctx.agent_hardener.manifests.update(name, workspace=ctx.workspace, **body)
         typer.secho(f"Updated manifest '{name}': {', '.join(sorted(body))}", fg="green")
 
     return app

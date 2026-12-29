@@ -458,6 +458,19 @@ class TestRenderFabricDockerfile:
         assert "NAT_VERSION" not in result
         assert "ghcr.io/astral-sh/uv:0.13.4" in result
 
+    @pytest.mark.parametrize(("scope", "cache_id"), [(None, "uv_cache"), ("team-a", "uv_cache_team-a")])
+    def test_cache_mounts_use_the_scoped_id(self, fabric_agent_config: Path, scope: str | None, cache_id: str) -> None:
+        result = render_fabric_dockerfile(fabric_agent_config, cache_scope=scope)
+
+        mounts = [line for line in result.splitlines() if "--mount=type=cache" in line]
+        assert mounts
+        assert all(f"id={cache_id}," in line for line in mounts)
+
+    @pytest.mark.parametrize("scope", ["Team", "a,b", "a\nRUN echo pwned", "../x", "team-a\n"])
+    def test_unsafe_cache_scope_is_rejected(self, fabric_agent_config: Path, scope: str) -> None:
+        with pytest.raises(ValueError, match="cache scope"):
+            render_fabric_dockerfile(fabric_agent_config, cache_scope=scope)
+
     def test_non_string_default_harness_uses_base_plugin(self, tmp_path: Path) -> None:
         from nemo_agents_plugin.container.template import get_contract_version, render_fabric_dockerfile
 
@@ -1618,11 +1631,21 @@ class TestValidateAgentConfig:
 
 
 class TestDetectAgentConfigFormat:
-    def test_missing_config_format_defaults_to_nat(self, agent_config: Path) -> None:
+    def test_missing_config_format_defaults_to_fabric(self, tmp_path: Path) -> None:
+        from nemo_agents_plugin.container.builder import detect_agent_config_format
+        from nemo_agents_plugin.entities import NEMO_AGENTS_SPEC_CONFIG_FORMAT
+
+        config = tmp_path / "agent.yaml"
+        config.write_text("name: fabric-agent\n")
+        assert detect_agent_config_format(config) == NEMO_AGENTS_SPEC_CONFIG_FORMAT
+
+    def test_tagged_nat_config(self, tmp_path: Path) -> None:
         from nemo_agents_plugin.container.builder import detect_agent_config_format
         from nemo_agents_plugin.entities import NAT_WORKFLOW_CONFIG_FORMAT
 
-        assert detect_agent_config_format(agent_config) == NAT_WORKFLOW_CONFIG_FORMAT
+        config = tmp_path / "workflow.yaml"
+        config.write_text("config_format: nat-workflow-v1\nworkflow: {}\n")
+        assert detect_agent_config_format(config) == NAT_WORKFLOW_CONFIG_FORMAT
 
     def test_detects_platform_agent_config(self, tmp_path: Path) -> None:
         from nemo_agents_plugin.container.builder import detect_agent_config_format
@@ -1636,7 +1659,7 @@ class TestDetectAgentConfigFormat:
     @pytest.mark.parametrize(
         ("content", "error"),
         [
-            ("config_format: future-format-v99\n", "Unsupported agent config format"),
+            ("config_format: future-format-v99\n", "unsupported config_format"),
             ("config_format: [unterminated\n", "YAML parse error"),
         ],
     )
@@ -2179,6 +2202,8 @@ class TestPackageCommand:
                     "package",
                     "--agent",
                     str(agent_config),
+                    "--config-format",
+                    "nat-workflow-v1",
                     "--nat-version",
                     "1.5.0",
                     "--output",
@@ -2194,11 +2219,16 @@ class TestPackageCommand:
         mock_build.assert_not_called()
         mock_push.assert_not_called()
 
+    @pytest.mark.parametrize("tagged", [False, True])
     def test_fabric_no_build_renders_fabric_dockerfile_and_ignore(
-        self, package_cli, fabric_agent_config: Path, tmp_path: Path
+        self, package_cli, fabric_agent_config: Path, tmp_path: Path, tagged: bool
     ) -> None:
         """Fabric ``--no-build`` renders without invoking either image builder."""
         app, runner = package_cli
+        if not tagged:
+            fabric_agent_config.write_text(
+                fabric_agent_config.read_text().removeprefix("config_format: nemo-agents-spec-v1\n")
+            )
         output = tmp_path / "Dockerfile.fabric"
 
         with (
@@ -2221,6 +2251,8 @@ class TestPackageCommand:
         assert result.exit_code == 0, result.stdout
         rendered = output.read_text()
         assert "nemo_agents_plugin.fabric.server" in rendered
+        assert 'com.nemo.agent.framework="nemo_helix_agent"' in rendered
+        assert 'org.opencontainers.image.title="fabric-agent"' in rendered
         assert "ENV AGENT_CONFIG_PATH=/workspace/agent.yaml" in rendered
         assert "NAT_VERSION" not in rendered
         assert (tmp_path / ".dockerignore").exists()
@@ -2322,6 +2354,8 @@ class TestPackageCommand:
                 "package",
                 "--agent",
                 str(config),
+                "--config-format",
+                "nat-workflow-v1",
                 "--pyproject",
                 str(pyproject),
                 "--nat-version",
@@ -2347,6 +2381,8 @@ class TestPackageCommand:
                 "package",
                 "--agent",
                 str(agent_config),
+                "--config-format",
+                "nat-workflow-v1",
                 "--nat-version",
                 "1.4.0",
                 "--no-build",
@@ -2374,7 +2410,7 @@ class TestPackageCommand:
         # Branch 1: no --nat-version flag, no env var → warning with the default version.
         unpinned = runner.invoke(
             app,
-            ["package", "--agent", str(agent_config), "--no-build"],
+            ["package", "--agent", str(agent_config), "--config-format", "nat-workflow-v1", "--no-build"],
         )
         assert unpinned.exit_code == 0, unpinned.stdout
         warn_stream = unpinned.stderr or unpinned.stdout
@@ -2385,7 +2421,16 @@ class TestPackageCommand:
         # Branch 2: explicit --nat-version → no warning on the version at all.
         pinned = runner.invoke(
             app,
-            ["package", "--agent", str(agent_config), "--nat-version", "1.4.0", "--no-build"],
+            [
+                "package",
+                "--agent",
+                str(agent_config),
+                "--config-format",
+                "nat-workflow-v1",
+                "--nat-version",
+                "1.4.0",
+                "--no-build",
+            ],
         )
         assert pinned.exit_code == 0, pinned.stdout
         combined = (pinned.stderr or "") + pinned.stdout
@@ -2406,6 +2451,8 @@ class TestPackageCommand:
                     "package",
                     "--agent",
                     str(agent_config),
+                    "--config-format",
+                    "nat-workflow-v1",
                     "--nat-version",
                     "1.5.0",
                     "--tag",
@@ -2436,7 +2483,15 @@ class TestPackageCommand:
             mock_build.return_value = "my-agent:dev"
             result = runner.invoke(
                 app,
-                ["package", "--agent", str(agent_config), "--nat-version", "1.8.0"],
+                [
+                    "package",
+                    "--agent",
+                    str(agent_config),
+                    "--config-format",
+                    "nat-workflow-v1",
+                    "--nat-version",
+                    "1.8.0",
+                ],
             )
 
         assert result.exit_code == 0, result.stdout
@@ -2467,6 +2522,8 @@ class TestPackageCommand:
                     "package",
                     "--agent",
                     str(agent_config),
+                    "--config-format",
+                    "nat-workflow-v1",
                     "--nat-version",
                     "1.8.0",
                     "--base-image-url",
@@ -2600,6 +2657,8 @@ class TestPackageCommand:
                 "package",
                 "--agent",
                 str(agent_config),
+                "--config-format",
+                "nat-workflow-v1",
                 "--output",
                 str(output),
                 "--no-build",
@@ -2617,6 +2676,7 @@ class TestPackageCommand:
         with (
             patch("nemo_agents_plugin.container.builder.build_nat_agent_image") as mock_build,
             patch("nemo_agents_plugin.container.publisher.docker_push") as mock_push,
+            patch("nemo_agents_plugin.container.registry.registry_has_credentials", return_value=True),
         ):
             mock_build.return_value = "my-agent:1.0"
             mock_push.return_value = "nvcr.io/my-org/my-agent:1.0"
@@ -2627,6 +2687,8 @@ class TestPackageCommand:
                     "package",
                     "--agent",
                     str(agent_config),
+                    "--config-format",
+                    "nat-workflow-v1",
                     "--nat-version",
                     "1.5.0",
                     "--tag",
@@ -2644,6 +2706,220 @@ class TestPackageCommand:
         mock_push.assert_called_once_with(
             local_tag="my-agent:1.0", registry="nvcr.io/my-org", push_tag=None, on_progress=typer.echo
         )
+
+    def test_publish_rejects_a_registry_url_before_building(self, package_cli, fabric_agent_config: Path) -> None:
+        app, runner = package_cli
+
+        with patch("nemo_agents_plugin.container.builder.build_fabric_agent_image") as mock_build:
+            result = runner.invoke(
+                app,
+                ["package", "--agent", str(fabric_agent_config), "--publish", "--registry", "http://nvcr.io/my-org/"],
+            )
+
+        assert result.exit_code == 1
+        assert "Use: --registry nvcr.io/my-org" in result.stderr
+        mock_build.assert_not_called()
+
+    def test_publish_without_registry_credentials_warns_and_still_publishes(
+        self, package_cli, fabric_agent_config: Path
+    ) -> None:
+        app, runner = package_cli
+
+        with (
+            patch(
+                "nemo_agents_plugin.container.builder.build_fabric_agent_image", return_value="triage-abc:1.0"
+            ) as mock_build,
+            patch("nemo_agents_plugin.container.publisher.docker_push", side_effect=lambda **kw: kw["push_tag"]),
+            patch("nemo_agents_plugin.container.registry.registry_has_credentials", return_value=False),
+        ):
+            result = runner.invoke(
+                app, ["package", "--agent", str(fabric_agent_config), "--publish", "--registry", "nvcr.io/my-org"]
+            )
+
+        assert result.exit_code == 0, result.stderr
+        assert "Warning: Docker has no credentials for nvcr.io/my-org" in result.stderr
+        assert "docker login nvcr.io -u '$oauthtoken'" in result.stderr
+        mock_build.assert_called_once()
+        assert "Published: nvcr.io/my-org/triage-abc:1.0-" in result.stdout
+
+    def test_publish_checks_credentials_for_the_push_tag_host(self, package_cli, fabric_agent_config: Path) -> None:
+        app, runner = package_cli
+
+        with (
+            patch(
+                "nemo_agents_plugin.container.builder.build_fabric_agent_image", return_value="triage-abc:1.0"
+            ) as mock_build,
+            patch("nemo_agents_plugin.container.publisher.docker_push", side_effect=lambda **kw: kw["push_tag"]),
+            patch("nemo_agents_plugin.container.registry.registry_has_credentials", return_value=False) as creds,
+        ):
+            result = runner.invoke(
+                app,
+                [
+                    "package",
+                    "--agent",
+                    str(fabric_agent_config),
+                    "--publish",
+                    "--registry",
+                    "nvcr.io/my-org",
+                    "--push-tag",
+                    "ghcr.io/me/agent:1",
+                ],
+            )
+
+        assert result.exit_code == 0, result.stderr
+        creds.assert_called_once_with("ghcr.io/me/agent:1")
+        assert "docker login ghcr.io" in result.stderr
+        mock_build.assert_called_once()
+        assert "Published: ghcr.io/me/agent:1" in result.stdout
+
+    def test_publish_defaults_to_a_unique_push_tag(self, package_cli, fabric_agent_config: Path) -> None:
+        app, runner = package_cli
+
+        with (
+            patch("nemo_agents_plugin.container.builder.build_fabric_agent_image", return_value="triage-abc:1.0"),
+            patch("nemo_agents_plugin.container.publisher.docker_push", side_effect=lambda **kw: kw["push_tag"]),
+            patch("nemo_agents_plugin.container.registry.registry_has_credentials", return_value=True),
+            patch("nemo_agents_plugin.cli.datetime") as clock,
+        ):
+            clock.now.return_value.strftime.return_value = "20261120120000"
+            result = runner.invoke(
+                app, ["package", "--agent", str(fabric_agent_config), "--publish", "--registry", "nvcr.io/my-org/"]
+            )
+
+        assert result.exit_code == 0, result.stderr
+        assert "Published: nvcr.io/my-org/triage-abc:1.0-20261120120000" in result.stdout
+
+    def test_push_failure_with_only_tag_hints_the_registry_login(self, package_cli, fabric_agent_config: Path) -> None:
+        from nemo_agents_plugin.container.errors import ImagePublishError
+
+        app, runner = package_cli
+
+        with (
+            patch("nemo_agents_plugin.container.builder.build_fabric_agent_image", return_value="triage:1"),
+            patch("nemo_agents_plugin.container.publisher.docker_push", side_effect=ImagePublishError("denied")),
+            patch("nemo_agents_plugin.container.registry.registry_has_credentials", return_value=True),
+        ):
+            result = runner.invoke(
+                app,
+                [
+                    "package",
+                    "--agent",
+                    str(fabric_agent_config),
+                    "--tag",
+                    "triage:1",
+                    "--publish",
+                    "--registry",
+                    "nvcr.io/my-org",
+                ],
+            )
+
+        assert result.exit_code == 1
+        assert "docker login nvcr.io -u '$oauthtoken'" in result.stderr
+
+    def test_default_push_tag_stays_within_dockers_tag_limit(self, package_cli, fabric_agent_config: Path) -> None:
+        app, runner = package_cli
+
+        with (
+            patch(
+                "nemo_agents_plugin.container.builder.build_fabric_agent_image", return_value=f"triage-abc:{'v' * 128}"
+            ),
+            patch("nemo_agents_plugin.container.publisher.docker_push", side_effect=lambda **kw: kw["push_tag"]),
+            patch("nemo_agents_plugin.container.registry.registry_has_credentials", return_value=True),
+            patch("nemo_agents_plugin.cli.datetime") as clock,
+        ):
+            clock.now.return_value.strftime.return_value = "20261120120000"
+            result = runner.invoke(
+                app, ["package", "--agent", str(fabric_agent_config), "--publish", "--registry", "nvcr.io/my-org"]
+            )
+
+        assert result.exit_code == 0, result.stderr
+        published_tag = result.stdout.rsplit(":", 1)[1].strip()
+        assert published_tag == f"{'v' * 113}-20261120120000"
+
+    def test_nemo_version_pins_the_build(self, package_cli, fabric_agent_config: Path) -> None:
+        app, runner = package_cli
+
+        with patch(
+            "nemo_agents_plugin.container.builder.build_fabric_agent_image", return_value="triage-abc:1.0"
+        ) as mock_build:
+            result = runner.invoke(app, ["package", "--agent", str(fabric_agent_config), "--nemo-version", "v0.10.0"])
+
+        assert result.exit_code == 0, result.stderr
+        assert mock_build.call_args.kwargs["contract_version"] == "0.10.0"
+
+    def test_nemo_version_pins_the_rendered_dockerfile(
+        self, package_cli, fabric_agent_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import nemo_agents_plugin.container.template as template
+
+        monkeypatch.setattr(template, "get_contract_version", lambda: "0.11.0.post3.dev0+5d62bc7400")
+        app, runner = package_cli
+        output = tmp_path / "Dockerfile"
+
+        result = runner.invoke(
+            app,
+            [
+                "package",
+                "--agent",
+                str(fabric_agent_config),
+                "--no-build",
+                "--output",
+                str(output),
+                "--nemo-version",
+                "0.10.0",
+            ],
+        )
+
+        assert result.exit_code == 0, result.stderr
+        assert '"nemo-helix[nemo-agents-plugin-deepagents]==0.10.0"' in output.read_text()
+
+    def test_nemo_version_is_refused_for_nat(self, package_cli, agent_config: Path) -> None:
+        app, runner = package_cli
+
+        with patch("nemo_agents_plugin.container.builder.build_nat_agent_image") as mock_build:
+            result = runner.invoke(
+                app,
+                [
+                    "package",
+                    "--agent",
+                    str(agent_config),
+                    "--config-format",
+                    "nat-workflow-v1",
+                    "--nat-version",
+                    "1.5.0",
+                    "--nemo-version",
+                    "0.10.0",
+                ],
+            )
+
+        assert result.exit_code == 1
+        assert "--nemo-version is only valid for Fabric" in result.stderr
+        mock_build.assert_not_called()
+
+    def test_nemo_version_is_refused_with_a_custom_dockerfile(
+        self, package_cli, fabric_agent_config: Path, tmp_path: Path
+    ) -> None:
+        app, runner = package_cli
+        dockerfile = tmp_path / "Dockerfile.custom"
+        dockerfile.write_text("FROM scratch\n")
+
+        with patch("nemo_agents_plugin.container.builder.build_fabric_agent_image") as mock_build:
+            result = runner.invoke(
+                app,
+                [
+                    "package",
+                    "--agent",
+                    str(fabric_agent_config),
+                    "--dockerfile",
+                    str(dockerfile),
+                    "--nemo-version",
+                    "0.10.0",
+                ],
+            )
+
+        assert result.exit_code == 1
+        assert "a custom --dockerfile installs its own nemo-helix" in result.stderr
+        mock_build.assert_not_called()
 
     def test_publish_without_registry_fails(self, package_cli, agent_config: Path) -> None:
         """``--publish`` without ``--registry`` is rejected before any build runs."""
@@ -2822,7 +3098,16 @@ class TestPackagingSafetyRegressions:
         # Default output → refuse, preserve.
         default_result = runner.invoke(
             app,
-            ["package", "--agent", str(agent_config), "--nat-version", "1.4.0", "--no-build"],
+            [
+                "package",
+                "--agent",
+                str(agent_config),
+                "--config-format",
+                "nat-workflow-v1",
+                "--nat-version",
+                "1.4.0",
+                "--no-build",
+            ],
         )
         assert default_result.exit_code != 0
         assert "refusing to overwrite" in (default_result.stderr or default_result.stdout)
@@ -2835,6 +3120,8 @@ class TestPackagingSafetyRegressions:
                 "package",
                 "--agent",
                 str(agent_config),
+                "--config-format",
+                "nat-workflow-v1",
                 "--nat-version",
                 "1.4.0",
                 "--no-build",
@@ -2868,6 +3155,8 @@ class TestPackagingSafetyRegressions:
                 "package",
                 "--agent",
                 str(agent_config),
+                "--config-format",
+                "nat-workflow-v1",
                 "--nat-version",
                 "1.4.0",
                 "--no-build",
@@ -3100,6 +3389,22 @@ class TestInstallableContractVersion:
             require_installable_contract_version("0.3.0.post402.dev0+062f0ac6e8")
 
         assert "carries a local build identifier and is a developmental release" in str(excinfo.value)
+
+    def test_rejection_names_the_working_checkout_commands(self) -> None:
+        from nemo_agents_plugin.container.template import (
+            WHEEL_BUILD_COMMAND,
+            WHEEL_ENV,
+            WHEEL_LATEST,
+            require_installable_contract_version,
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            require_installable_contract_version("0.3.0.post402.dev0+062f0ac6e8")
+
+        message = str(excinfo.value)
+        assert WHEEL_BUILD_COMMAND in message
+        assert f"export {WHEEL_ENV}={WHEEL_LATEST}" in message
+        assert "nemo services run" in message
 
     @pytest.mark.parametrize("version", ["0.3.0", "0.4.0", "1.0.0.post1", "0.4.0rc1"])
     def test_published_versions_are_accepted(self, version: str) -> None:
@@ -3357,6 +3662,20 @@ class TestFabricWheelInstall:
 
         with pytest.raises(ValueError, match="needs a source checkout"):
             builder.build_fabric_agent_image(fabric_agent_config, skip_validation=True, agent_author="x")
+
+    def test_latest_in_a_checkout_without_dist_names_the_build_command(
+        self, fabric_agent_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from nemo_agents_plugin.container import builder
+        from nemo_agents_plugin.container.template import WHEEL_BUILD_COMMAND, WHEEL_ENV, WHEEL_LATEST
+
+        monkeypatch.setattr(builder, "_source_checkout_dist_dir", lambda: tmp_path / "dist")
+        monkeypatch.setenv(WHEEL_ENV, WHEEL_LATEST)
+
+        with pytest.raises(ValueError, match="no nemo-helix wheels") as raised:
+            builder.build_fabric_agent_image(fabric_agent_config, skip_validation=True, agent_author="x")
+
+        assert WHEEL_BUILD_COMMAND in str(raised.value)
 
     def test_latest_with_an_empty_dist_names_the_build_command(
         self, fabric_agent_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3706,3 +4025,177 @@ class TestFabricWheelInstall:
             build_fabric_agent_image(fabric_agent_config, wheel=wheel, skip_validation=True)
 
         assert collision.read_text() == "USER OWNED"
+
+
+class TestFabricContractVersionPin:
+    """``package-deploy`` packages from a source checkout for a platform running a release,
+    so the build pins that release instead of the host's unpublished version."""
+
+    @patch("nemo_agents_plugin.container.builder.docker_build")
+    def test_pinned_release_replaces_the_host_version(
+        self, mock_build: MagicMock, fabric_agent_config: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import nemo_agents_plugin.container.template as template
+        from nemo_agents_plugin.container.builder import build_fabric_agent_image
+
+        monkeypatch.setattr(template, "get_contract_version", lambda: "0.11.0.post3.dev0+5d62bc7400")
+        rendered: dict[str, str] = {}
+        mock_build.side_effect = lambda **kwargs: rendered.setdefault(
+            "dockerfile", (fabric_agent_config.parent / "Dockerfile.generated").read_text()
+        )
+
+        build_fabric_agent_image(fabric_agent_config, skip_validation=True, agent_author="x", contract_version="0.10.0")
+
+        assert '"nemo-helix[nemo-agents-plugin-deepagents]==0.10.0"' in rendered["dockerfile"]
+        assert 'com.nemo.agent.contract-version="0.10.0"' in rendered["dockerfile"]
+
+    @patch("nemo_agents_plugin.container.builder.docker_build")
+    def test_pinned_release_with_a_wheel_is_refused_before_building(
+        self, mock_build: MagicMock, fabric_agent_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from nemo_agents_plugin.container.builder import build_fabric_agent_image
+        from nemo_agents_plugin.container.template import WHEEL_ENV
+
+        wheel = tmp_path / "nemo_helix-0.4.0-py3-none-any.whl"
+        wheel.write_bytes(b"wheel")
+        monkeypatch.setenv(WHEEL_ENV, str(wheel))
+
+        with pytest.raises(ValueError, match=f"unset {WHEEL_ENV}"):
+            build_fabric_agent_image(
+                fabric_agent_config, skip_validation=True, agent_author="x", contract_version="0.10.0"
+            )
+        mock_build.assert_not_called()
+
+    def test_shared_params_follow_the_pinned_release(
+        self, fabric_agent_config: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import nemo_agents_plugin.container.template as template
+
+        monkeypatch.setattr(template, "get_contract_version", lambda: "0.11.0.post3.dev0+5d62bc7400")
+
+        pinned = template.resolve_shared_render_params(fabric_agent_config, contract_version="0.10.0")
+        unpinned = template.resolve_shared_render_params(fabric_agent_config)
+
+        assert pinned.contract_version == "0.10.0"
+        assert unpinned.contract_version == "0.11.0.post3.dev0+5d62bc7400"
+
+    @pytest.mark.parametrize("version", ["dev", "0.11.0.dev0", "0.11.0+abc"])
+    def test_unpublished_versions_are_not_installable(self, version: str) -> None:
+        from nemo_agents_plugin.container.template import require_installable_contract_version
+
+        with pytest.raises(ValueError, match="no package index serves it"):
+            require_installable_contract_version(version)
+
+
+class TestPinBaseImage:
+    INDEX = {
+        "manifests": [
+            {"digest": "sha256:amd", "platform": {"os": "linux", "architecture": "amd64"}},
+            {"digest": "sha256:arm", "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}},
+            {"digest": "sha256:att", "platform": {"os": "unknown", "architecture": "unknown"}},
+        ]
+    }
+
+    @staticmethod
+    def _registry(
+        monkeypatch: pytest.MonkeyPatch, manifest: object, triggers: dict[str, list[str]] | None = None
+    ) -> tuple[bytes, list[str]]:
+        import json
+
+        import nemo_agents_plugin.container.builder as builder
+
+        raw = manifest if isinstance(manifest, bytes) else json.dumps(manifest).encode()
+        pulled: list[str] = []
+
+        def _onbuild(ref: str) -> list[str]:
+            pulled.append(ref)
+            return (triggers or {}).get(ref.rpartition("@")[2], [])
+
+        monkeypatch.setattr(builder, "_registry_manifest", lambda ref: raw)
+        monkeypatch.setattr(builder, "_onbuild_triggers", _onbuild)
+        return raw, pulled
+
+    def test_pins_the_digest_of_the_bytes_it_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import hashlib
+
+        from nemo_agents_plugin.container.builder import pin_base_image
+
+        raw, pulled = self._registry(monkeypatch, {"config": {"digest": "sha256:cfg"}, "layers": []})
+        digest = f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+        assert pin_base_image("registry.example/base", "release", ["linux/amd64"]) == f"release@{digest}"
+        assert pulled == [f"registry.example/base@{digest}"]
+
+    @pytest.mark.parametrize(
+        ("platforms", "expected"),
+        [
+            (["linux/amd64"], ["sha256:amd"]),
+            (["linux/arm64"], ["sha256:arm"]),
+            (["linux/amd64", "linux/arm64/v8"], ["sha256:amd", "sha256:arm"]),
+        ],
+    )
+    def test_checks_each_built_platform_by_digest(
+        self, monkeypatch: pytest.MonkeyPatch, platforms: list[str], expected: list[str]
+    ) -> None:
+        from nemo_agents_plugin.container.builder import pin_base_image
+
+        _, pulled = self._registry(monkeypatch, self.INDEX)
+
+        pin_base_image("registry.example/base", "release", platforms)
+
+        assert pulled == [f"registry.example/base@{digest}" for digest in expected]
+
+    def test_single_platform_pins_the_inspected_image_not_the_index(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from nemo_agents_plugin.container.builder import pin_base_image
+
+        self._registry(monkeypatch, self.INDEX)
+
+        assert pin_base_image("registry.example/base", "release", ["linux/amd64"]) == "release@sha256:amd"
+
+    def test_multi_platform_pins_the_index(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import hashlib
+
+        from nemo_agents_plugin.container.builder import pin_base_image
+
+        raw, _ = self._registry(monkeypatch, self.INDEX)
+
+        pinned = pin_base_image("registry.example/base", "release", ["linux/amd64", "linux/arm64"])
+
+        assert pinned == f"release@sha256:{hashlib.sha256(raw).hexdigest()}"
+
+    @pytest.mark.parametrize(
+        ("manifest", "platforms"),
+        [({"config": {}, "layers": []}, ["linux/amd64"]), (INDEX, ["linux/amd64", "linux/arm64"])],
+    )
+    def test_rejects_onbuild_triggers(
+        self, monkeypatch: pytest.MonkeyPatch, manifest: dict[str, Any], platforms: list[str]
+    ) -> None:
+        import hashlib
+        import json
+
+        from nemo_agents_plugin.container.builder import pin_base_image
+
+        own = f"sha256:{hashlib.sha256(json.dumps(manifest).encode()).hexdigest()}"
+        self._registry(monkeypatch, manifest, {own: ["RUN true"], "sha256:arm": ["RUN true"]})
+
+        with pytest.raises(ValueError, match="ONBUILD"):
+            pin_base_image("registry.example/base", "release", platforms)
+
+    @pytest.mark.parametrize(
+        ("manifest", "platforms"),
+        [
+            (b"not json", ["linux/amd64"]),
+            ({"manifests": [{"platform": {}}]}, ["linux/amd64"]),
+            (INDEX, ["linux/s390x"]),
+        ],
+    )
+    def test_uninspectable_base_fails_the_build(
+        self, monkeypatch: pytest.MonkeyPatch, manifest: object, platforms: list[str]
+    ) -> None:
+        from nemo_agents_plugin.container.builder import pin_base_image
+        from nemo_agents_plugin.container.errors import ImageBuildError
+
+        self._registry(monkeypatch, manifest)
+
+        with pytest.raises(ImageBuildError, match="could not inspect"):
+            pin_base_image("registry.example/base", "release", platforms)

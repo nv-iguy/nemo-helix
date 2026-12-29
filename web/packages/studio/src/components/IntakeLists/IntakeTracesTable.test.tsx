@@ -96,7 +96,7 @@ describe('IntakeTracesTable', () => {
       history: '/workspaces/default/intake/traces',
       routes: [
         {
-          path: ROUTES.workspace.intakeTraces,
+          path: '/workspaces/:workspace/intake/traces',
           element: <IntakeTracesTable workspace="default" />,
         },
         {
@@ -153,7 +153,7 @@ describe('IntakeTracesTable', () => {
       history: '/workspaces/default/intake/traces',
       routes: [
         {
-          path: ROUTES.workspace.intakeTraces,
+          path: '/workspaces/:workspace/intake/traces',
           element: <IntakeTracesTable workspace="default" />,
         },
         {
@@ -176,7 +176,7 @@ describe('IntakeTracesTable', () => {
     );
   });
 
-  it('seeds a clearable 30-day started_at filter into trace list requests', async () => {
+  it('applies a clearable 30-day started_at filter to trace list requests without putting it in the URL', async () => {
     const user = userEvent.setup();
     const startedAtParams: Array<string | null> = [];
     server.use(
@@ -186,12 +186,18 @@ describe('IntakeTracesTable', () => {
       })
     );
 
-    renderRoute(<IntakeTracesTable workspace="default" />, {
-      history: '/workspaces/default/intake/traces',
-    });
+    renderRoute(
+      <>
+        <IntakeTracesTable workspace="default" />
+        <LocationDisplay />
+      </>,
+      { history: '/workspaces/default/intake/traces' }
+    );
 
     await screen.findByText('Answer customer policy question');
-    await waitFor(() => expect(startedAtParams.filter(Boolean).length).toBeGreaterThan(0));
+    expect(startedAtParams.length).toBeGreaterThan(0);
+    expect(startedAtParams.every(Boolean)).toBe(true);
+    expect(screen.getByTestId(LOCATION_DISPLAY_TEST_ID).textContent).not.toContain('filters');
 
     const seededGte = new Date(startedAtParams.filter(Boolean).at(-1) as string);
     const daysAgo = (Date.now() - seededGte.getTime()) / 86_400_000;
@@ -268,7 +274,8 @@ describe('IntakeTracesTable', () => {
     expect(screen.queryByText('Evaluation Run ID')).not.toBeInTheDocument();
   });
 
-  it('filters trace list requests by agent from a deep link', async () => {
+  it('scopes list requests to agentName and does not offer the agent column filter', async () => {
+    const user = userEvent.setup();
     const agentParams: (string | null)[] = [];
     server.use(
       http.get(mockApiUrl(getListTracesQueryKey, ':workspace'), ({ request }) => {
@@ -277,11 +284,17 @@ describe('IntakeTracesTable', () => {
       })
     );
 
-    renderRoute(<IntakeTracesTable workspace="default" />, {
-      history: getIntakeTracesRoute('default', { agentName: 'email-security-triage' }),
+    renderRoute(<IntakeTracesTable workspace="default" agentName="agent-a" />, {
+      history: '/workspaces/default/intake/traces',
     });
 
-    await waitFor(() => expect(agentParams).toContain('email-security-triage'));
+    await screen.findByText('Answer customer policy question');
+    expect(agentParams.length).toBeGreaterThan(0);
+    expect(agentParams.every((value) => value === 'agent-a')).toBe(true);
+
+    await user.click(await screen.findByTestId('open-filters-button'));
+    expect(await screen.findByTestId('column-filter-session_id')).toBeInTheDocument();
+    expect(screen.queryByTestId('column-filter-agent_name')).not.toBeInTheDocument();
   });
   it('offers the intake skill and CLI when no traces have been ingested', async () => {
     const user = userEvent.setup();
@@ -360,7 +373,9 @@ describe('IntakeTracesTable', () => {
       server.use(
         http.get(mockApiUrl(getListTracesQueryKey, ':workspace'), async () => {
           requestCount += 1;
-          if (requestCount > 1) await pollHeld;
+          if (requestCount > 1) {
+            await pollHeld;
+          }
           return HttpResponse.json(mockTracesPage);
         })
       );

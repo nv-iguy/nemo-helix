@@ -1120,11 +1120,14 @@ def test_router_aux_loss_coef_becomes_an_hf_config_override(
     assert compile_grpo_config(step, job_ctx)["policy"]["hf_config_overrides"] == {"router_aux_loss_coef": 0.0}
 
 
+# 0: Nemotron 3 Nano 4B records a depth of 0. Its remote NemotronHForCausalLM has no such
+# kwarg, so sending num_nextn_predict_layers=0 failed GRPO model init with a TypeError.
+@pytest.mark.parametrize("num_nextn_predict_layers", [None, 0])
 def test_hf_config_overrides_omitted_when_router_coef_unset(
-    tmp_path: Path, job_ctx: NHXJobContext, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, job_ctx: NHXJobContext, monkeypatch: pytest.MonkeyPatch, num_nextn_predict_layers: int | None
 ) -> None:
     monkeypatch.setenv("NHX_JOB_STORAGE_PVC_CLAIM", "nhx-job-storage")
-    step, _ = _prepared_step(tmp_path)
+    step, _ = _prepared_step(tmp_path, num_nextn_predict_layers=num_nextn_predict_layers)
 
     assert "hf_config_overrides" not in compile_grpo_config(step, job_ctx)["policy"]
 
@@ -1538,50 +1541,14 @@ class TestGrpoPassthroughKnobs:
         assert generation["vllm_kwargs"] == {"moe_backend": "triton"}
         assert "vllm_kwargs" not in generation["vllm_cfg"]
 
-    def test_image_size_reaches_vllm_and_the_policy_processor(self, tmp_path: Path, job_ctx: NHXJobContext) -> None:
+    def test_processor_kwargs_reach_the_policy_processor(self, tmp_path: Path, job_ctx: NHXJobContext) -> None:
         step, _ = _prepared_step(tmp_path, has_vision_tower=True)
-        step.model.max_pixels = 2_621_440
+        step.model.processor_kwargs = {"min_num_patches": 256, "max_num_patches": 2304}
 
         cfg = compile_grpo_config(step, job_ctx)
 
-        bounds = {"max_pixels": 2_621_440, "min_pixels": 65_536}
-        assert cfg["policy"]["generation"]["vllm_kwargs"]["mm_processor_kwargs"] == bounds
-        assert cfg["policy"]["tokenizer"]["tokenizer_kwargs"] == {
-            "size": {"longest_edge": 2_621_440, "shortest_edge": 65_536}
-        }
-
-    def test_caller_mm_processor_kwargs_keep_the_pixel_bounds(self, tmp_path: Path, job_ctx: NHXJobContext) -> None:
-        step, _ = _prepared_step(
-            tmp_path,
-            has_vision_tower=True,
-            grpo=GRPOConfig(
-                num_generations_per_prompt=4,
-                vllm_kwargs={"mm_processor_kwargs": {"min_pixels": 1, "do_rescale": False}},
-            ),
-        )
-        step.model.max_pixels = 2_621_440
-
-        cfg = compile_grpo_config(step, job_ctx)
-
-        assert cfg["policy"]["generation"]["vllm_kwargs"]["mm_processor_kwargs"] == {
-            "max_pixels": 2_621_440,
-            "min_pixels": 65_536,
-            "do_rescale": False,
-        }
-
-    @pytest.mark.parametrize("value", ["max_pixels=1", 5, ["min_pixels"]])
-    def test_non_dict_mm_processor_kwargs_is_rejected(
-        self, tmp_path: Path, job_ctx: NHXJobContext, value: object
-    ) -> None:
-        step, _ = _prepared_step(
-            tmp_path,
-            has_vision_tower=True,
-            grpo=GRPOConfig(num_generations_per_prompt=4, vllm_kwargs={"mm_processor_kwargs": value}),
-        )
-        step.model.max_pixels = 2_621_440
-
-        with pytest.raises(ValueError, match="mm_processor_kwargs must be a dict"):
-            compile_grpo_config(step, job_ctx)
+        assert cfg["policy"]["tokenizer"]["tokenizer_kwargs"] == {"min_num_patches": 256, "max_num_patches": 2304}
+        assert "mm_processor_kwargs" not in cfg["policy"]["generation"]["vllm_kwargs"]
 
     @pytest.mark.parametrize("parser", ["hermes", None], ids=["model-declares-parser", "no-parser"])
     def test_rollout_chat_server_gets_the_model_tool_parser(
@@ -1782,9 +1749,7 @@ def test_grpo_vision_checkpoint_sets_is_vlm_and_leaves_image_urls(
     assert cfg["policy"]["generation"]["vllm_kwargs"]["limit_mm_per_prompt"] == {"image": 1}
     assert cfg["policy"]["generation"]["vllm_kwargs"]["skip_mm_profiling"] is True
     assert cfg["policy"]["automodel_cfg"]["lora_cfg"]["exclude_modules"] == [
-        "*vision_tower*",
-        "*vision_model*",
-        "*vision_projector*",
+        "*vision*",
         "*visual*",
         "*image_encoder*",
         "*multi_modal_projector*",
@@ -1809,7 +1774,7 @@ def test_grpo_vision_unions_a_caller_exclude_with_the_vision_patterns(
 
     exclude = compile_grpo_config(step, job_ctx)["policy"]["automodel_cfg"]["lora_cfg"]["exclude_modules"]
 
-    assert exclude[0] == "*vision_tower*"
+    assert exclude[0] == "*vision*"
     assert exclude[-1] == "*.out_proj"
 
 
@@ -1902,11 +1867,17 @@ def test_grpo_image_limit_is_the_widest_prompt(
     assert cfg["policy"]["generation"]["vllm_kwargs"]["limit_mm_per_prompt"] == {"image": 3}
 
 
+@pytest.mark.parametrize(("max_rollout_turns", "expected"), [(1, 2), (2, 3)])
 def test_grpo_image_limit_includes_the_validation_file(
-    tmp_path: Path, job_ctx: NHXJobContext, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, job_ctx: NHXJobContext, monkeypatch: pytest.MonkeyPatch, max_rollout_turns: int, expected: int
 ) -> None:
+    """Held-out inline images count, and each later turn can add a tool image on top."""
     monkeypatch.setenv("NHX_JOB_STORAGE_PVC_CLAIM", "nhx-job-storage")
-    step, dataset = _prepared_step(tmp_path, has_vision_tower=True)
+    step, dataset = _prepared_step(
+        tmp_path,
+        grpo=GRPOConfig(num_generations_per_prompt=4, max_rollout_turns=max_rollout_turns),
+        has_vision_tower=True,
+    )
     images = [{"type": "image", "image": f"page-{index}.png"} for index in range(2)]
     row = {
         "responses_create_params": {
@@ -1919,18 +1890,23 @@ def test_grpo_image_limit_includes_the_validation_file(
 
     cfg = compile_grpo_config(step, job_ctx)
 
-    assert cfg["policy"]["generation"]["vllm_kwargs"]["limit_mm_per_prompt"] == {"image": 2}
+    assert cfg["policy"]["generation"]["vllm_kwargs"]["limit_mm_per_prompt"] == {"image": expected}
 
 
-def test_grpo_text_rows_on_a_vision_model_limit_images_to_one(
-    tmp_path: Path, job_ctx: NHXJobContext, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("max_rollout_turns", "expected"), [(1, 1), (2, 1), (3, 2)])
+def test_grpo_text_rows_on_a_vision_model_limit_images_to_the_tool_turns(
+    tmp_path: Path, job_ctx: NHXJobContext, monkeypatch: pytest.MonkeyPatch, max_rollout_turns: int, expected: int
 ) -> None:
     monkeypatch.setenv("NHX_JOB_STORAGE_PVC_CLAIM", "nhx-job-storage")
-    step, _ = _prepared_step(tmp_path, has_vision_tower=True)
+    step, _ = _prepared_step(
+        tmp_path,
+        grpo=GRPOConfig(num_generations_per_prompt=4, max_rollout_turns=max_rollout_turns),
+        has_vision_tower=True,
+    )
 
     cfg = compile_grpo_config(step, job_ctx)
 
-    assert cfg["policy"]["generation"]["vllm_kwargs"]["limit_mm_per_prompt"] == {"image": 1}
+    assert cfg["policy"]["generation"]["vllm_kwargs"]["limit_mm_per_prompt"] == {"image": expected}
 
 
 def test_grpo_refuses_sequence_packing_for_a_vision_model(
@@ -1957,7 +1933,8 @@ def test_caller_vllm_kwargs_and_lora_targets_are_kept(
         lora=LoRAConfig(target_modules=["*.q_proj"]),
         grpo=GRPOConfig(
             num_generations_per_prompt=4,
-            vllm_kwargs={"moe_backend": "triton"},
+            max_rollout_turns=3,
+            vllm_kwargs={"moe_backend": "triton", "limit_mm_per_prompt": {"image": 5}},
             automodel_kwargs={"freeze_config": {"freeze_vision_tower": False}},
         ),
         has_vision_tower=True,
@@ -1968,7 +1945,8 @@ def test_caller_vllm_kwargs_and_lora_targets_are_kept(
 
     assert cfg["policy"]["generation"]["vllm_kwargs"]["moe_backend"] == "triton"
     assert cfg["policy"]["generation"]["vllm_kwargs"]["skip_mm_profiling"] is True
-    assert cfg["policy"]["generation"]["vllm_kwargs"]["limit_mm_per_prompt"] == {"image": 1}
+    # The caller's image limit beats the computed one (2 for three turns).
+    assert cfg["policy"]["generation"]["vllm_kwargs"]["limit_mm_per_prompt"] == {"image": 5}
     assert cfg["policy"]["generation"]["vllm_kwargs"]["mm_processor_cache_gb"] == 0
     assert cfg["policy"]["automodel_cfg"]["automodel_kwargs"]["freeze_config"] == {"freeze_vision_tower": False}
     assert cfg["policy"]["automodel_cfg"]["lora_cfg"]["target_modules"] == ["*.q_proj"]

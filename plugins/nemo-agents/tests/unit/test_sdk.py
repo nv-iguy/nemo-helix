@@ -18,7 +18,7 @@ from nemo_agents_plugin.entities import (
 )
 from nemo_agents_plugin.sdk import AgentsResource, AsyncAgentsResource, agents_sdk_resources
 from nemo_agents_plugin.session_protocol import SESSION_ID_HEADER
-from nemo_helix_plugin.agents.types import ReferenceConfig
+from nemo_helix_plugin.agents.types import FilesetSkillSource, ReferenceConfig
 from nemo_helix_plugin.client.client import AsyncNemoClient, NemoClient
 
 _Handler = Callable[[httpx.Request], httpx.Response]
@@ -64,10 +64,11 @@ def test_register_resolves_default_model_placeholder_before_post() -> None:
     config = {"llms": {"llm": {"_type": "openai", "model_name": "${NEMO_DEFAULT_MODEL}"}}}
 
     with patch("nemo_agents_plugin.utils.get_default_model", return_value="team-a/nemotron"):
-        result = client.register(name="calc", config=config)
+        result = client.register(name="calc", config=config, config_format="nat-workflow-v1")
 
     assert result == {"name": "calc"}
     assert captured["path"] == "/apis/agents/v2/workspaces/team-a/agents"
+    assert captured["body"]["config_format"] == "nat-workflow-v1"
     assert captured["body"]["config"]["llms"]["llm"]["model_name"] == "team-a/nemotron"
     assert config["llms"]["llm"]["model_name"] == "${NEMO_DEFAULT_MODEL}"
 
@@ -189,6 +190,7 @@ def test_deployments_create_forwards_image_entrypoint_mode() -> None:
         deployment_mode="docker",
         image="repo/calc:1.0",
         use_image_entrypoint=True,
+        gateway_read_timeout_seconds=900,
     )
 
     assert captured["body"] == {
@@ -196,6 +198,7 @@ def test_deployments_create_forwards_image_entrypoint_mode() -> None:
         "deployment_mode": "docker",
         "image": "repo/calc:1.0",
         "use_image_entrypoint": True,
+        "gateway_read_timeout_seconds": 900,
     }
 
 
@@ -348,6 +351,56 @@ def test_compute_specs_get_and_delete() -> None:
     assert got == {"name": "big"}
     assert ("GET", "/apis/agents/v2/workspaces/team-a/compute-specs/big") in captured["calls"]
     assert ("DELETE", "/apis/agents/v2/workspaces/team-a/compute-specs/big") in captured["calls"]
+
+
+def test_skills_create_list_get_and_delete() -> None:
+    calls: list[tuple[str, str]] = []
+    bodies: list[dict[str, Any]] = []
+    skill = {"name": "code-review", "source": {"fileset": "team-a/review-skills", "path": "code-review"}}
+    pagination = {"page": 1, "page_size": 1, "current_page_size": 1, "total_pages": 1, "total_results": 1}
+    page = {"data": [skill], "pagination": pagination}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append((req.method, req.url.path))
+        if req.method == "POST":
+            bodies.append(_read_json(req))
+            return httpx.Response(201, json=skill)
+        if req.method == "DELETE":
+            return httpx.Response(204)
+        if req.url.path.endswith("/skills"):
+            return httpx.Response(200, json=page)
+        return httpx.Response(200, json=skill)
+
+    client = AgentsResource(_client(handler))
+    # The source is a typed model or a plain dict; an unset `path` is left out, so the skill is its whole FileSet.
+    created = client.skills.create(
+        name="code-review",
+        source=FilesetSkillSource(fileset="review-skills", path="code-review"),
+        description="Reviews a diff.",
+    )
+    client.skills.create(name="triage", source={"fileset": "triage-skills"})
+    listed = client.skills.list()
+    got = client.skills.get("code-review")
+    client.skills.delete("code-review")
+
+    assert created == got == skill
+    assert listed == page
+    assert bodies == [
+        {
+            "name": "code-review",
+            "description": "Reviews a diff.",
+            "source": {"fileset": "review-skills", "path": "code-review"},
+        },
+        {"name": "triage", "description": "", "source": {"fileset": "triage-skills"}},
+    ]
+    skills = "/apis/agents/v2/workspaces/team-a/skills"
+    assert calls == [
+        ("POST", skills),
+        ("POST", skills),
+        ("GET", skills),
+        ("GET", f"{skills}/code-review"),
+        ("DELETE", f"{skills}/code-review"),
+    ]
 
 
 def test_execute_job_create_posts_spec_to_job_collection() -> None:

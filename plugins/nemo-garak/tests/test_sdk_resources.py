@@ -16,6 +16,7 @@ payload and calls the job with an explicit local ``JobContext``.
 from __future__ import annotations
 
 import io
+import logging
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +35,7 @@ from nemo_garak.entities import (
 )
 from nemo_garak.sdk import AsyncGarakPluginResource, GarakPluginResource
 from nemo_garak.sdk_resources.job_resources import AsyncGarakJobResource, GarakJobResource
+from nemo_helix_plugin.client.auth import AsyncFromSyncTokenProvider, StaticToken
 from nemo_helix_plugin.client.client import AsyncNemoClient, NemoClient
 from nemo_helix_plugin.job_context import JobContext
 
@@ -596,6 +598,26 @@ def _make_tar_bytes() -> bytes:
     return buf.getvalue()
 
 
+@pytest.fixture
+def wait_log_pages() -> list[MagicMock]:
+    # Warning captured from HelixTaskLoggingProvider with log_format="json".
+    platform_warning = (
+        '{"level": "warning", "logger": "nemo_garak.audit", "timestamp": "2026-12-09T20:20:03.146998Z", '
+        '"filename": "<string>", "func_name": "<module>", "lineno": 1, "message": "Processing probe"}'
+    )
+    entries = [
+        {"message": platform_warning},
+        {"message": "plain text"},
+        {"message": "{malformed"},
+        {"message": '{"message":"missing metadata"}'},
+        {"message": '{"logger":"nemo_garak","level":42,"message":"bad severity"}'},
+        {"message": '{"name":"other","levelname":"ERROR","message":"unrelated"}'},
+        {"message": None},
+    ]
+    legacy = {"message": 'prefix {"name":"nemo_garak.audit","levelname":"INFO","message":"Legacy record"}'}
+    return [_ok_response({"data": entries, "next_page": "page-2"}), _ok_response({"data": [legacy]})]
+
+
 class TestGarakJobResource:
     def _make_resource(self) -> tuple[_SyncHelix, GarakJobResource]:
         platform = _SyncHelix()
@@ -648,39 +670,39 @@ class TestGarakJobResource:
         with pytest.raises(RuntimeError):
             resource.check_if_complete(raise_if_not_complete=True)
 
-    def test_wait_until_done_polls_until_completed(self) -> None:
+    def test_wait_until_done_polls_until_completed(
+        self, wait_log_pages: list[MagicMock], caplog: pytest.LogCaptureFixture
+    ) -> None:
         platform, resource = self._make_resource()
-        # Status sequence: active → completed; logs return empty pages each time.
-        status_responses = [
-            _ok_response({"id": "platform-job-original", "status": "active"}),
-            _ok_response({"id": "platform-job-original", "status": "active"}),
-            _ok_response({"id": "platform-job-original", "status": "completed"}),
-        ]
-        logs_response = _ok_response({"data": [], "next_page": None})
-        platform.http.get.side_effect = (
-            status_responses[:1] + [logs_response, status_responses[1]] + [logs_response, status_responses[2]]
-        )
+        caplog.set_level(logging.INFO, logger="nemo_garak.sdk_resources.job_resources")
+        active = _ok_response({"id": "platform-job-original", "status": "active"})
+        completed = _ok_response({"id": "platform-job-original", "status": "completed"})
+        platform.http.get.side_effect = [active, *wait_log_pages, active, *wait_log_pages, completed]
 
         with patch("nemo_garak.sdk_resources.job_resources._pause"):
             resource.wait_until_done()
 
-        # Final status call resolves to "completed" — no RuntimeError raised.
+        assert [
+            (r.levelname, r.getMessage()) for r in caplog.records if r.name == "nemo_garak.sdk_resources.job_resources"
+        ] == [
+            ("WARNING", "Processing probe"),
+            ("INFO", "Legacy record"),
+            ("WARNING", "Audit job completed with warnings."),
+        ]
 
-    def test_wait_until_done_exits_on_terminal_failure(self) -> None:
+    @pytest.mark.parametrize("status", ["error", "cancelled"])
+    def test_wait_until_done_exits_on_terminal_failure(
+        self, status: str, wait_log_pages: list[MagicMock], caplog: pytest.LogCaptureFixture
+    ) -> None:
         platform, resource = self._make_resource()
-        status_responses = [
-            _ok_response({"id": "platform-job-original", "status": "active"}),
-            _ok_response({"id": "platform-job-original", "status": "error"}),
-        ]
-        logs_response = _ok_response({"data": [], "next_page": None})
-        platform.http.get.side_effect = [
-            status_responses[0],
-            logs_response,
-            status_responses[1],
-        ]
+        active = _ok_response({"id": "platform-job-original", "status": "active"})
+        terminal = _ok_response({"id": "platform-job-original", "status": status})
+        platform.http.get.side_effect = [active, *wait_log_pages, terminal, *wait_log_pages]
 
         with patch("nemo_garak.sdk_resources.job_resources._pause"):
-            resource.wait_until_done()  # must not raise — just logs error and returns
+            resource.wait_until_done()
+
+        assert f"Audit job terminated with status {status!r}." in caplog.messages
 
     def test_download_artifacts_raises_when_not_completed(self) -> None:
         platform, resource = self._make_resource()
@@ -763,20 +785,19 @@ class TestAsyncGarakJobResource:
         with pytest.raises(RuntimeError):
             await resource.check_if_complete(raise_if_not_complete=True)
 
-    async def test_wait_until_done_polls_until_completed(self) -> None:
+    async def test_wait_until_done_polls_until_completed(
+        self, wait_log_pages: list[MagicMock], caplog: pytest.LogCaptureFixture
+    ) -> None:
         platform, resource = self._make_resource()
-        status_responses = [
-            _ok_response({"id": "platform-job-original", "status": "active"}),
-            _ok_response({"id": "platform-job-original", "status": "active"}),
-            _ok_response({"id": "platform-job-original", "status": "completed"}),
-        ]
-        logs_response = _ok_response({"data": [], "next_page": None})
-        platform.http.get.side_effect = (
-            status_responses[:1] + [logs_response, status_responses[1]] + [logs_response, status_responses[2]]
-        )
+        active = _ok_response({"id": "platform-job-original", "status": "active"})
+        completed = _ok_response({"id": "platform-job-original", "status": "completed"})
+        platform.http.get.side_effect = [active, *wait_log_pages, active, *wait_log_pages, completed]
 
         with patch("nemo_garak.sdk_resources.job_resources._async_pause", new=AsyncMock()):
             await resource.wait_until_done()
+
+        assert caplog.messages.count("Processing probe") == 1
+        assert "Audit job completed with warnings." in caplog.messages
 
     async def test_download_artifacts_raises_when_not_completed(self) -> None:
         platform, resource = self._make_resource()
@@ -796,3 +817,88 @@ class TestAsyncGarakJobResource:
         result = await resource.download_artifacts(path=tmp_path)
 
         assert result == tmp_path
+
+
+# ---------------------------------------------------------------------------
+# Identity: requests made through the SDK carry the client's headers and token
+# ---------------------------------------------------------------------------
+
+
+def _identity_response() -> MagicMock:
+    response = MagicMock(spec=httpx.Response)
+    response.json.return_value = {"name": "job-1", "id": "job-id-1"}
+    return response
+
+
+class _HeaderedHelix(NemoClient):
+    def __init__(self) -> None:
+        self.http = MagicMock(spec=httpx.Client)
+        super().__init__(
+            base_url="https://platform.example.invalid",
+            http_client=self.http,
+            url_resolver=lambda url: url.replace("platform.example.invalid", "routed.example.invalid"),
+            auth=StaticToken("job-token"),
+            default_headers={"X-Test-Header": "kept"},
+        )
+
+
+class _AsyncHeaderedHelix(AsyncNemoClient):
+    def __init__(self) -> None:
+        self.http = AsyncMock(spec=httpx.AsyncClient)
+        super().__init__(
+            base_url="https://platform.example.invalid",
+            http_client=self.http,
+            url_resolver=lambda url: url.replace("platform.example.invalid", "routed.example.invalid"),
+            auth=AsyncFromSyncTokenProvider(StaticToken("job-token")),
+            default_headers={"X-Test-Header": "kept"},
+        )
+
+
+class TestSdkRequestIdentity:
+    def test_target_create_sends_default_and_auth_headers(self) -> None:
+        platform = _HeaderedHelix()
+        platform.http.post.return_value = _identity_response()
+        platform.http.post.return_value.json.return_value = _target_payload()
+
+        GarakPluginResource(platform).targets.create(workspace="default", name="t", type="test", model="test.Blank")
+
+        assert httpx.URL(platform.http.post.call_args.args[0]).host == "routed.example.invalid"
+        headers = platform.http.post.call_args.kwargs["headers"]
+        assert headers["X-Test-Header"] == "kept"
+        assert headers["Authorization"] == "Bearer job-token"
+
+    def test_submit_and_list_jobs_send_identity(self) -> None:
+        platform = _HeaderedHelix()
+        platform.http.post.return_value = _identity_response()
+        platform.http.get.return_value = _identity_response()
+        resource = GarakPluginResource(platform)
+
+        resource.submit(config="cfg", target="tgt")
+        resource.list_jobs()
+
+        for call in (platform.http.post.call_args, platform.http.get.call_args):
+            assert call.kwargs["headers"]["Authorization"] == "Bearer job-token"
+            assert call.kwargs["headers"]["X-Test-Header"] == "kept"
+
+    def test_credentialless_client_sends_no_headers_kwarg(self) -> None:
+        platform = _SyncHelix()
+        platform.http.get.return_value = _identity_response()
+
+        GarakPluginResource(platform).list_jobs()
+
+        assert "headers" not in platform.http.get.call_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_async_target_create_sends_default_and_auth_headers(self) -> None:
+        platform = _AsyncHeaderedHelix()
+        platform.http.post.return_value = _identity_response()
+        platform.http.post.return_value.json.return_value = _target_payload()
+
+        await AsyncGarakPluginResource(platform).targets.create(
+            workspace="default", name="t", type="test", model="test.Blank"
+        )
+
+        assert httpx.URL(platform.http.post.call_args.args[0]).host == "routed.example.invalid"
+        headers = platform.http.post.call_args.kwargs["headers"]
+        assert headers["X-Test-Header"] == "kept"
+        assert headers["Authorization"] == "Bearer job-token"

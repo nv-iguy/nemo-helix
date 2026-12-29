@@ -25,6 +25,7 @@ from harbor_fixtures import ErrorAwareQualityMetric, write_harbor_trial_result
 from nhx_evals_sdk.agent_eval.evaluator import AgentEvaluator
 from nhx_evals_sdk.agent_eval.metrics import AgentPhaseSuccessMetric
 from nhx_evals_sdk.agent_eval.results import AgentEvalSummary
+from nhx_evals_sdk.agent_eval.runtimes.harbor.mcp_servers import HarborMcpServer
 from nhx_evals_sdk.agent_eval.runtimes.harbor.runtime import (
     HOST_ALIAS_JOB,
     NETWORK_RESTRICTED_JOB,
@@ -586,6 +587,7 @@ async def test_errored_harbor_rewards_and_metric_owned_exclusions_are_independen
     _write_trial(job_dir, "t__b_runtime_reward", "t", reward=0.8, exception="RuntimeError")
     _write_trial(job_dir, "t__c_runtime_missing", "t", reward=None, exception="RuntimeError")
     _write_trial(job_dir, "t__d_timeout", "t", reward=0.6, exception="AgentTimeoutError")
+    _write_trial(job_dir, "t__e_timeout", "t", reward=None, exception="AgentTimeoutError")
     task = AgentEvalTask(
         id="t",
         intent="test",
@@ -607,7 +609,8 @@ async def test_errored_harbor_rewards_and_metric_owned_exclusions_are_independen
         ("t__a_success", AgentEvalTrialStatus.COMPLETED),
         ("t__b_runtime_reward", AgentEvalTrialStatus.PARTIAL),
         ("t__c_runtime_missing", AgentEvalTrialStatus.PARTIAL),
-        ("t__d_timeout", AgentEvalTrialStatus.PARTIAL),
+        ("t__d_timeout", AgentEvalTrialStatus.COMPLETED),
+        ("t__e_timeout", AgentEvalTrialStatus.COMPLETED),
     ]
     harbor_scores = [score for score in result.scores if score.metric_type == "harbor_reward"]
     assert [(score.trial_id, score.outputs[0].value) for score in harbor_scores] == [
@@ -615,21 +618,22 @@ async def test_errored_harbor_rewards_and_metric_owned_exclusions_are_independen
         ("t__b_runtime_reward", 0.8),
         ("t__c_runtime_missing", 0.0),
         ("t__d_timeout", 0.6),
+        ("t__e_timeout", 0.0),
     ]
     missing_reward_score = next(score for score in harbor_scores if score.trial_id == "t__c_runtime_missing")
     assert {"output": "reward", "reason": "absent"} in [
         diagnostic.details for diagnostic in missing_reward_score.diagnostics
     ]
-    assert result.summary.score("harbor_reward.reward").mean == pytest.approx(0.6)
+    assert result.summary.score("harbor_reward.reward").mean == pytest.approx(0.48)
     assert result.summary.metric_coverage["harbor_reward"]["format_ok"].model_dump() == {
-        "total": 4,
+        "total": 5,
         "scored": 1,
         "failed": 0,
-        "missing": 3,
+        "missing": 4,
     }
 
     quality_scores = [score for score in result.scores if score.metric_type == "error_aware_quality"]
-    assert [[output.value for output in score.outputs] for score in quality_scores] == [[1.0], [], [], [1.0]]
+    assert [[output.value for output in score.outputs] for score in quality_scores] == [[1.0], [], [], [1.0], [1.0]]
     assert [
         diagnostic.details
         for score in quality_scores
@@ -640,18 +644,18 @@ async def test_errored_harbor_rewards_and_metric_owned_exclusions_are_independen
         {"output": "quality", "reason": "excluded_error_type"},
     ]
     assert result.summary.metric_coverage["error_aware_quality"]["quality"].model_dump() == {
-        "total": 4,
-        "scored": 2,
+        "total": 5,
+        "scored": 3,
         "failed": 0,
         "missing": 2,
     }
     quality_view = result.summary.score("view.quality")
-    assert (quality_view.count, quality_view.nan_count, quality_view.mean) == (2, 2, 1.0)
+    assert (quality_view.count, quality_view.nan_count, quality_view.mean) == (3, 2, 1.0)
     assert result.summary.error_trial_ids == {
         "RuntimeError": ["t__b_runtime_reward", "t__c_runtime_missing"],
-        "AgentTimeoutError": ["t__d_timeout"],
+        "AgentTimeoutError": ["t__d_timeout", "t__e_timeout"],
     }
-    assert result.summary.trial_count == 4
+    assert result.summary.trial_count == 5
 
 
 def test_reward_with_no_matching_reward_key_is_partial_and_warns(tmp_path: Path, caplog) -> None:
@@ -877,6 +881,46 @@ def test_runtime_config_defaults_and_runner_requires_a_source() -> None:
         asyncio.run(runner.run_tasks([AgentEvalTask(id="t", intent="x", inputs={})]))
 
 
+@pytest.mark.parametrize(
+    ("key", "import_path", "hint"),
+    [
+        ("extra_env", None, "env_vars.*env_secrets"),
+        ("model_name", "pkg:Agent", "agent_model_name"),
+        ("logs_dir", None, "log directory"),
+        ("cls", None, "factory class"),
+        ("name", None, "agent_name"),
+        ("import_path", "pkg:Agent", "agent_import_path"),
+    ],
+)
+def test_agent_kwargs_cannot_repeat_factory_arguments(key: str, import_path: str | None, hint: str) -> None:
+    with pytest.raises(ValidationError, match=rf"agent_kwargs\.{key}.*{hint}") as exc:
+        HarborRuntimeConfig(agent_import_path=import_path, agent_kwargs={key: "private-value"})
+    assert "private-value" not in str(exc.value)
+
+
+@pytest.mark.parametrize("field", ["agent_import_path", "agent_name"])
+def test_imported_agent_can_still_accept_a_name(field: str) -> None:
+    config = HarborRuntimeConfig.model_validate({field: "pkg:Agent", "agent_kwargs": {"name": "reviewer"}})
+    assert config.agent_kwargs["name"] == "reviewer"
+    with pytest.raises(ValidationError, match=r"agent_kwargs\.import_path"):
+        HarborRuntimeConfig.model_validate({field: "pkg:Agent", "agent_kwargs": {"import_path": "pkg:Other"}})
+
+
+def test_acp_registry_shorthand_uses_the_named_agent_factory() -> None:
+    with pytest.raises(ValidationError, match=r"agent_kwargs\.name"):
+        HarborRuntimeConfig(agent_name="acp:example", agent_kwargs={"name": "override"})
+
+
+def test_only_acp_shorthand_reserves_registry_spec() -> None:
+    kwargs = {"registry_spec": "other"}
+    with pytest.raises(ValidationError, match=r"agent_kwargs\.registry_spec.*acp:"):
+        HarborRuntimeConfig(agent_name="acp:example", agent_kwargs=kwargs)
+
+    assert HarborRuntimeConfig(agent_name="acp", agent_kwargs=kwargs).agent_kwargs == kwargs
+    imported = HarborRuntimeConfig(agent_name="acp:example", agent_import_path="pkg:Agent", agent_kwargs=kwargs)
+    assert imported.agent_kwargs == kwargs
+
+
 def test_runtime_config_refuses_plaintext_credentials_in_agent_kwargs() -> None:
     """A credential in ``agent_kwargs`` is refused, because Harbor would persist it beyond reach.
 
@@ -917,15 +961,11 @@ def test_runtime_config_refuses_an_issued_token_under_an_innocuous_key() -> None
 
 
 @pytest.mark.asyncio
-async def test_run_refuses_credentials_injected_after_validation(tmp_path: Path) -> None:
-    """The guard is re-run where Harbor is handed the kwargs, not only where the config is built.
-
-    ``model_copy(update=...)`` and ``model_construct`` skip validators, and the repo already uses the
-    former to vary a config between runs — so a validator alone leaves a supported in-process route
-    to the same six files.
-    """
+@pytest.mark.parametrize(("key", "value"), [("api_key", "nvapi-not-a-real-key"), ("model_name", "other-model")])
+async def test_run_refuses_invalid_agent_kwargs_injected_after_validation(tmp_path: Path, key: str, value: str) -> None:
+    """Recheck credentials and factory collisions at launch because ``model_copy`` skips validators."""
     config = HarborRuntimeConfig(jobs_dir=tmp_path / "jobs", job_name="j").model_copy(
-        update={"agent_kwargs": {"api_key": "nvapi-not-a-real-key"}}
+        update={"agent_kwargs": {key: value}}
     )
 
     completed = tmp_path / "jobs" / "j" / "trial"
@@ -935,7 +975,7 @@ async def test_run_refuses_credentials_injected_after_validation(tmp_path: Path)
         config.model_copy(update={"force_rerun": True}), tmp_path / "dataset", None, job_name="j", env_templates={}
     )
 
-    with pytest.raises(ValueError, match="api_key"):
+    with pytest.raises(ValueError, match=key):
         await run_job()
 
     # The guard runs before `force_rerun` clears the job dir: refusing must not cost completed trials.
@@ -1173,7 +1213,21 @@ async def test_under_covered_job_resumes_when_harbor_can(tmp_path: Path, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mutation", ["agent", "agent_kwargs", "env_secrets", "env_vars", "task", "option"])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "agent",
+        "agent_kwargs",
+        "env_secrets",
+        "env_vars",
+        "mcp_servers",
+        "skills",
+        "skill_contents",
+        "skill_name",
+        "task",
+        "option",
+    ],
+)
 async def test_changed_inputs_invalidate_the_cache(tmp_path: Path, mutation: str) -> None:
     # Each of these changes what a run would produce, so the stamped dir must not be
     # served. Reaching run_job (and failing there) is the observable signal.
@@ -1195,6 +1249,25 @@ async def test_changed_inputs_invalidate_the_cache(tmp_path: Path, mutation: str
         config = config.model_copy(update={"env_secrets": {"OPENAI_API_KEY": SecretRef("openai-api-key")}})
     elif mutation == "env_vars":
         config = config.model_copy(update={"env_vars": {"AGENT_MODE": "fast"}})
+    elif mutation == "mcp_servers":
+        server = HarborMcpServer(name="docs", transport="streamable-http", url="https://mcp.example.com/mcp")
+        config = config.model_copy(update={"mcp_servers": [server]})
+    elif mutation in ("skills", "skill_contents"):
+        skill = tmp_path / "skills" / "review"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("Review the diff.\n")
+        config = config.model_copy(update={"skills": [tmp_path / "skills"]})
+        if mutation == "skill_contents":
+            # The same directory with other contents is another run.
+            _stamp_for(config, task, job_dir)
+            (skill / "SKILL.md").write_text("Review the diff twice.\n")
+    elif mutation == "skill_name":
+        # Harbor names a skill after its directory, so the same files under another name are another run.
+        skill = tmp_path / "review"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("Review the diff.\n")
+        _stamp_for(config.model_copy(update={"skills": [skill]}), task, job_dir)
+        config = config.model_copy(update={"skills": [skill.rename(tmp_path / "audit")]})
     elif mutation == "task":
         (dataset_path / "t" / "task.toml").write_text('[task]\nname = "t"\nchanged = true\n')
     else:
@@ -1262,6 +1335,129 @@ async def test_agent_kwargs_and_env_reach_harbor_agent_config_unchanged(
         assert agent_config.name == "oracle"
     else:
         assert agent_config.import_path is not None and agent_config.import_path.endswith(":WrappedAgent")
+
+
+def test_run_mcp_servers_cannot_overwrite_agent_kwargs() -> None:
+    server = HarborMcpServer(name="docs", url="https://mcp.example.com/sse")
+    with pytest.raises(ValidationError, match=r"agent_kwargs\.mcp_servers"):
+        HarborRuntimeConfig(agent_name="codex", mcp_servers=[server], agent_kwargs={"mcp_servers": []})
+
+
+@pytest.mark.asyncio
+async def test_only_selected_tasks_with_mcp_servers_conflict_with_agent_kwargs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nhx_evals_sdk.agent_eval.runtimes.harbor import runtime as harbor_runtime
+
+    dataset = tmp_path / "dataset"
+    _harbor_task(dataset, "plain")
+    _harbor_task(dataset, "tools", '[[environment.mcp_servers]]\nname = "docs"\nurl = "https://mcp.example.com/sse"\n')
+    config = HarborRuntimeConfig(
+        jobs_dir=tmp_path / "jobs",
+        job_name="kept",
+        agent_import_path="custom:Agent",
+        agent_kwargs={"mcp_servers": ["custom"]},
+        force_rerun=True,
+    )
+    created: list[Any] = []
+
+    async def create(job_config: Any) -> _FakeJob:
+        created.append(job_config)
+        return _FakeJob()
+
+    monkeypatch.setattr(harbor_runtime, "_create_harbor_job", create)
+    job_dir, run_job = _build_native_job(config, dataset, ["plain"], env_templates={})
+    await run_job()
+    assert created[0].agents[0].kwargs == {"mcp_servers": ["custom"]}
+
+    job_dir.mkdir(parents=True, exist_ok=True)
+    _, run_job = _build_native_job(config, dataset, None, env_templates={})
+    with pytest.raises(ValueError, match=r"agent_kwargs\.mcp_servers.*tools"):
+        await run_job()
+    assert job_dir.is_dir()
+    assert len(created) == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_servers_and_skills_reach_harbor_agent_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Harbor is handed the run's MCP servers as given and its skill directories as absolute paths."""
+    from nhx_evals_sdk.agent_eval.runtimes.harbor import runtime as harbor_runtime
+
+    (tmp_path / "skills" / "review").mkdir(parents=True)
+    (tmp_path / "skills" / "review" / "SKILL.md").write_text("Review the diff.\n")
+    monkeypatch.chdir(tmp_path)
+    config = HarborRuntimeConfig.model_validate(
+        {
+            "jobs_dir": tmp_path / "jobs",
+            "job_name": "skilled",
+            "agent_name": "codex",
+            "mcp_servers": [
+                {"name": "docs", "transport": "http", "url": "https://mcp.example.com/mcp"},
+                {"name": "files", "transport": "stdio", "command": "npx", "args": ["-y", "server-filesystem"]},
+            ],
+            # Relative: Harbor would read a relative path that doesn't exist as a GitHub repository.
+            "skills": ["skills"],
+        }
+    )
+    created: list[Any] = []
+
+    class FakeJob(_HookableJob):
+        @classmethod
+        async def create(cls, job_config: Any) -> "FakeJob":
+            created.append(job_config)
+            return cls()
+
+        async def run(self) -> None:
+            return None
+
+    monkeypatch.setattr(harbor_runtime, "_create_harbor_job", FakeJob.create)
+    _, run_job = _build_native_job(config, tmp_path / "dataset", None, job_name="skilled", env_templates={})
+    await run_job()
+
+    (agent_config,) = created[0].agents
+    assert [server.model_dump() for server in agent_config.mcp_servers] == [
+        {
+            "name": "docs",
+            "transport": "streamable-http",
+            "url": "https://mcp.example.com/mcp",
+            "command": None,
+            "args": [],
+        },
+        {"name": "files", "transport": "stdio", "url": None, "command": "npx", "args": ["-y", "server-filesystem"]},
+    ]
+    assert agent_config.skills == [str((tmp_path / "skills").resolve())]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_skills_directory_refuses_the_run_before_it_deletes_anything(tmp_path: Path) -> None:
+    job_dir = tmp_path / "jobs" / "kept"
+    job_dir.mkdir(parents=True)
+    config = HarborRuntimeConfig(
+        jobs_dir=tmp_path / "jobs", job_name="kept", agent_name="codex", skills=[tmp_path / "absent"], force_rerun=True
+    )
+    _, run_job = _build_native_job(config, tmp_path / "dataset", None, job_name="kept", env_templates={})
+
+    with pytest.raises(FileNotFoundError, match="skills directory"):
+        await run_job()
+
+    assert job_dir.is_dir()
+
+
+def test_a_cache_stamp_from_before_mcp_servers_and_skills_still_matches_a_run_without_them(tmp_path: Path) -> None:
+    """Adding the two fields must not cost every cached job dir a Docker re-run."""
+    from nhx_evals_sdk.agent_eval.runtimes.harbor.runtime import CACHE_STAMP_FILENAME, _cache_is_stale, _cache_stamp
+
+    config, job_dir, task = _seed_cached_job(tmp_path)
+    dataset_path = Path(str(task.metadata["harbor_dataset_path"]))
+    stamp_file = job_dir / CACHE_STAMP_FILENAME
+    older = {
+        key: value for key, value in json.loads(stamp_file.read_text()).items() if key not in ("mcp_servers", "skills")
+    }
+    stamp_file.write_text(json.dumps(older))
+
+    assert _cache_is_stale(job_dir, _cache_stamp(config, dataset_path, [task])) is False
 
 
 @pytest.mark.asyncio
@@ -2288,7 +2484,7 @@ _STAMP_COVERED_HARBOR_FIELDS = {
     # Carries TRACE_DIR, the container trace path verifiers read.
     "verifier": {"trace_dir"},
     "retry": {"max_retries"},
-    "agents": {"agent_name", "agent_import_path", "agent_model_name"},
+    "agents": {"agent_name", "agent_import_path", "agent_model_name", "mcp_servers", "skills"},
     "timeout_multiplier": {"timeout_multiplier"},
     "agent_timeout_multiplier": {"agent_timeout_multiplier"},
     "verifier_timeout_multiplier": {"verifier_timeout_multiplier"},
@@ -2640,8 +2836,7 @@ def test_a_real_harbor_error_payload_reaches_the_summary_rollup(tmp_path: Path) 
     # exactly as written rather than inventing an offset.
     occurred_at = trial.error.occurred_at
     assert occurred_at is not None and occurred_at.tzinfo is None
-    # Errored, but still scored -- FAILED would exclude it from scoring entirely.
-    assert trial.status is AgentEvalTrialStatus.PARTIAL
+    assert trial.status is AgentEvalTrialStatus.COMPLETED
     assert trial.metadata["reward"] == 0.0
     assert "exception_info" not in trial.metadata
 

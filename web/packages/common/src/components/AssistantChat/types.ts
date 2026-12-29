@@ -8,6 +8,7 @@ import type {
 } from '@assistant-ui/react';
 import type { DescribeChatError } from '@nemo/common/src/components/AssistantChat/describeChatError';
 import type { MessageContentProps } from '@nemo/common/src/components/Chat/MessageContent';
+import type { ReasoningSetting } from '@nemo/common/src/components/ReasoningSelect';
 import type { PromptData } from '@nemo/sdk/generated/platform/schema';
 import type { ChatCompletionTool } from 'openai/resources/index.mjs';
 import type { ComponentProps, ReactNode } from 'react';
@@ -72,10 +73,14 @@ export interface AssistantChatProps {
    * Optional prompt data used for system prompt and inference parameter defaults.
    */
   promptData?: PromptData;
+  /** The inference gateway's reasoning setting, sent with every request when set. */
+  reasoning?: ReasoningSetting;
   /**
    * Optional OpenAI-compatible tools for the request.
    */
   tools?: ChatCompletionTool[];
+  /** Extra headers sent with every completion request; memoize it. */
+  extraHeaders?: Record<string, string>;
   /**
    * Display name used in the composer placeholder.
    */
@@ -112,6 +117,8 @@ export interface AssistantChatProps {
    * parent derive seed-chip visibility from whether any messages exist.
    */
   onEmptyChange?: (isEmpty: boolean) => void;
+  /** Fires after the user resets the thread. */
+  onReset?: () => void;
   /**
    * Controls whether the internal composer is shown and how input is driven.
    * In `broadcast-all` mode the composer is suppressed; a page-level composer
@@ -177,4 +184,23 @@ export interface AssistantMessageCompletion {
    * the upstream model the request was sent to, not the VirtualModel's own name.
    */
   responseModel?: string;
+}
+
+export interface AgentStep {
+  readonly id: string;
+  readonly kind: 'model' | 'tool';
+  readonly name: string;
+  readonly status: 'running' | 'succeeded' | 'failed';
+  readonly agent?: string;
+  readonly agent_id?: string;
+  readonly duration_ms?: number;
+  readonly error_type?: string;
+  readonly http_status?: number;
+}
+
+export interface AgentStepArtifact {
+  readonly stepKind?: AgentStep['kind'];
+  readonly durationMs?: number;
+  readonly errorType?: string;
+  readonly httpStatus?: number;
 }

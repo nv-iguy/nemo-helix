@@ -9,6 +9,7 @@ import logging
 import subprocess
 import zipfile
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -175,6 +176,28 @@ def test_upload_project_dir_names_the_fileset_for_a_project(tmp_path: Path) -> N
 
     assert captured["prefix"] == "project"
     assert ref.ref == "default/project-abc123"
+
+
+def test_upload_files_to_fileset_keeps_each_file_at_its_relative_path(tmp_path: Path) -> None:
+    """A run's hitlogs share names across rounds; one fileset keeps them apart by path."""
+    sources = {}
+    for relative in ("round_1/garak/agent-breaker.hitlog.jsonl", "round_2/garak/agent-breaker.hitlog.jsonl"):
+        sources[relative] = tmp_path / relative
+        sources[relative].parent.mkdir(parents=True)
+        sources[relative].write_text(relative, encoding="utf-8")
+    files_client = MagicMock()
+    files_client.create_fileset.return_value.data.return_value.id = "allocation-id"
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(filesets, "client_from_platform", lambda _sdk, _cls: files_client)
+        ref = filesets.upload_files_to_fileset(make_sdk(), sources, workspace="default")
+
+    (fileset_name,) = {call.kwargs["name"] for call in files_client.upload_file.call_args_list}
+    assert ref == f"default/{fileset_name}"
+    assert fileset_name.startswith("hitlog-")
+    assert {call.kwargs["path"]: call.kwargs["content"] for call in files_client.upload_file.call_args_list} == {
+        relative: relative.encode() for relative in sources
+    }
 
 
 def test_cleanup_uses_only_the_captured_allocation_id() -> None:

@@ -17,7 +17,9 @@ import {
   outputColumn,
   REWRITTEN_SUFFIX,
 } from '@studio/components/AnonymizerRecordView/parse';
+import { readRewriteMetrics } from '@studio/components/AnonymizerRecordView/rewriteMetrics';
 import { ANONYMIZER_ENABLED } from '@studio/constants/environment';
+import { PreviewProgressStatus } from '@studio/routes/AnonymizerBuilderRoute/components/PreviewProgressStatus';
 import { RecordPager } from '@studio/routes/AnonymizerBuilderRoute/components/RecordPager';
 import type { UseAnonymizerPreview } from '@studio/routes/AnonymizerBuilderRoute/useAnonymizerPreview';
 import {
@@ -45,6 +47,9 @@ export const PreviewPanel: FC<PreviewPanelProps> = ({
     isDownloadingModel,
     downloadMessage,
     error,
+    startedAt,
+    stage,
+    progressMessage,
     hasRun,
     wasStopped,
   } = preview;
@@ -59,15 +64,14 @@ export const PreviewPanel: FC<PreviewPanelProps> = ({
   }
 
   const activeRow = records[recordIndex];
-  const { record, outputHeading } = useMemo(
-    () => ({
+  const { record, outputHeading, rewriteMetrics } = useMemo(() => {
+    const isRewritten = !!outputColumn(activeRow ?? {}, textColumn)?.endsWith(REWRITTEN_SUFFIX);
+    return {
       record: activeRow ? buildAnonymizerRecord(activeRow, textColumn) : undefined,
-      outputHeading: outputColumn(activeRow ?? {}, textColumn)?.endsWith(REWRITTEN_SUFFIX)
-        ? OUTPUT_HEADING_REWRITTEN
-        : OUTPUT_HEADING_REPLACED,
-    }),
-    [activeRow, textColumn]
-  );
+      outputHeading: isRewritten ? OUTPUT_HEADING_REWRITTEN : OUTPUT_HEADING_REPLACED,
+      rewriteMetrics: activeRow && isRewritten ? readRewriteMetrics(activeRow) : undefined,
+    };
+  }, [activeRow, textColumn]);
 
   // Rebuilt per streamed log frame otherwise, collapsed accordion or not.
   const logItems = useMemo(
@@ -110,6 +114,13 @@ export const PreviewPanel: FC<PreviewPanelProps> = ({
             {downloadMessage ?? 'Downloading the PII detector model (first run only)…'}
           </Banner>
         ) : null}
+        {isPreviewing ? (
+          <PreviewProgressStatus
+            progressMessage={progressMessage}
+            stage={stage}
+            startedAt={startedAt}
+          />
+        ) : null}
         {error ? (
           <Banner kind="inline" status="error">
             {error}
@@ -121,7 +132,11 @@ export const PreviewPanel: FC<PreviewPanelProps> = ({
           </Banner>
         ) : null}
         {record ? (
-          <AnonymizerRecordView outputHeading={outputHeading} record={record} />
+          <AnonymizerRecordView
+            outputHeading={outputHeading}
+            record={record}
+            rewriteMetrics={rewriteMetrics}
+          />
         ) : isPreviewing ? (
           <AnonymizerRecordSkeleton outputHeading={pendingOutputHeading} />
         ) : error ? null : (

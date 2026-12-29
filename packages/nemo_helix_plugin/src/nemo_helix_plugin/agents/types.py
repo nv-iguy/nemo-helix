@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from datetime import datetime
 from typing import Annotated, Any, Literal, NotRequired, Self, TypeAlias, TypedDict
 
@@ -34,8 +35,19 @@ JsonMap: TypeAlias = dict[str, Any]
 JsonObject: TypeAlias = JsonMap
 StringMap: TypeAlias = dict[str, str]
 
+GatewayReadTimeoutSeconds: TypeAlias = Annotated[
+    int | None,
+    Field(
+        strict=True,
+        ge=1,
+        le=int(sys.float_info.max),  # The HTTP transport uses a floating-point deadline.
+        description="Maximum seconds between upstream reads. When unset, use the gateway default.",
+        json_schema_extra={"type": ["integer", "null"]},  # Preserve null through OpenAPI union normalization.
+    ),
+]
+
 DeploymentStatus: TypeAlias = Literal["pending", "starting", "running", "failed", "deleting"]
-DeploymentMode: TypeAlias = Literal["subprocess", "docker", "k8s", "openshell"]
+DeploymentMode: TypeAlias = Literal["subprocess", "docker", "k8s", "openshell", "opensandbox"]
 EndpointProtocol: TypeAlias = Literal["http", "https", "grpc", "tcp"]
 SessionLifecycleStatus: TypeAlias = Literal["active", "expired", "lost", "closed"]
 AgentJobCollection: TypeAlias = Literal[
@@ -296,8 +308,77 @@ class AgentEnvironmentInline(BaseModel):
     )
 
 
+class FilesetSkillSource(BaseModel):
+    """Where an agent skill's files live: a folder of a FileSet that holds a ``SKILL.md``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fileset: str = Field(
+        description="The FileSet that holds the skill, as `workspace/name`, or `name` in the workspace of whatever "
+        "names this source.",
+    )
+    path: str | None = Field(
+        default=None,
+        description="The folder of the FileSet that holds the skill's `SKILL.md`. Unset, the skill is the whole "
+        "FileSet.",
+    )
+
+    @field_validator("fileset")
+    @classmethod
+    def _fileset_is_a_whole_fileset(cls, value: str) -> str:
+        if re.fullmatch(ENTITY_REF_PATTERN, value) is None:
+            raise ValueError(
+                "`fileset` must name a whole FileSet, as `workspace/name` or `name`; name the skill's folder in `path`"
+            )
+        return value
+
+    @field_validator("path")
+    @classmethod
+    def _path_is_a_folder_of_the_fileset(cls, value: str | None) -> str | None:
+        parts = (value or "").strip("/").split("/")
+        if parts == [""]:
+            return None
+        if any(part in ("", ".", "..") for part in parts):
+            raise ValueError("`path` must be a folder of the FileSet, without empty, `.` or `..` segments")
+        return "/".join(parts)
+
+    def in_workspace(self, workspace: str) -> Self:
+        """This source with its FileSet qualified: a bare name is read from ``workspace``.
+
+        Raises:
+            ValueError: A FileSet reference can't name ``workspace``. A workspace's name may hold `+`, `@`
+                or `:`, which a reference can't, and a reference stored so could not be read back.
+        """
+        if "/" in self.fileset:
+            return self
+        qualified = f"{workspace}/{self.fileset}"
+        if re.fullmatch(ENTITY_REF_PATTERN, qualified) is None:
+            raise ValueError(
+                f"a FileSet reference can't name workspace {workspace!r}: a reference holds only letters, digits, "
+                "`_`, `-` and `.`"
+            )
+        return self.model_copy(update={"fileset": qualified})
+
+
+#: Where a skill's files live. A FileSet folder is the only kind so far; each further kind is told by its
+#: own key, as an agent's ``source`` is.
+SkillSource: TypeAlias = FilesetSkillSource
+
+
+class SkillInline(BaseModel):
+    """An agent skill without entity identity: a description and where its files live."""
+
+    description: str = Field(default="", description="Human-readable description of the skill.")
+    source: SkillSource = Field(description="Where the skill's files live.")
+
+
 class AgentInline(BaseModel):
-    """Inline agent definition without entity identity."""
+    """Agent definition without entity identity.
+
+    Jobs can accept this inline instead of a registered agent reference.
+    Each consumer validates the formats it supports. For example, the
+    execute job accepts only Fabric agents.
+    """
 
     description: str = Field(default="", description="Human-readable description of the agent.")
     config: JsonMap = Field(
@@ -305,10 +386,19 @@ class AgentInline(BaseModel):
         description="Agent config dict interpreted according to config_format.",
     )
     config_format: str = Field(
-        default=NAT_WORKFLOW_CONFIG_FORMAT,
-        description="Agent config schema tag.",
+        default=NEMO_AGENTS_SPEC_CONFIG_FORMAT,
+        description="Agent config format. Use `nemo-agents-spec-v1` for Fabric or `nat-workflow-v1` for legacy NAT.",
     )
     context_schema: JsonMap | None = Field(default=None, description=CONTEXT_SCHEMA_DESCRIPTION)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _use_nested_format(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "config_format" not in data:
+            config = data.get("config")
+            if isinstance(config, dict) and "config_format" in config:
+                return {**data, "config_format": config["config_format"]}
+        return data
 
 
 class ReferenceConfig(BaseModel):
@@ -348,8 +438,8 @@ class PluginManagedAgentSpec(BaseModel):
     )
 
 
-class Agent(EntityMetadata, AgentInline):
-    """An agent definition stored in the Agents service."""
+class RegisteredAgentFields(AgentInline):
+    """Fields shared by stored Agent entities and typed client responses."""
 
     default_input: str | None = Field(default=None, description=DEFAULT_INPUT_DESCRIPTION)
     post_run_actions: PostRunActionKinds = Field(
@@ -360,6 +450,21 @@ class Agent(EntityMetadata, AgentInline):
     plugin_managed_agent: PluginManagedAgentSpec | None = Field(
         default=None, description=PLUGIN_MANAGED_AGENT_DESCRIPTION
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_legacy_format(cls, data: Any) -> Any:
+        # The entity store and API both include the persisted ID. Registrations
+        # always write a format, but records predating the tag were NAT.
+        if isinstance(data, dict) and (data.get("id") or data.get("entity_id")) and "config_format" not in data:
+            config = data.get("config", {})
+            if isinstance(config, dict) and "config_format" not in config:
+                return {**data, "config_format": NAT_WORKFLOW_CONFIG_FORMAT}
+        return data
+
+
+class Agent(EntityMetadata, RegisteredAgentFields):
+    """An agent definition stored in the Agents service."""
 
 
 class AgentComputeSpec(EntityMetadata, ComputeSpecInline):
@@ -374,10 +479,15 @@ class AgentEnvironment(EntityMetadata, AgentEnvironmentInline):
     """A reusable composition of environment and compute specs."""
 
 
+class Skill(EntityMetadata, SkillInline):
+    """A named agent skill: a pointer to where the skill's files live."""
+
+
 class AgentDeployment(EntityMetadata):
     """A running, pending, failed, or deleting deployment of an Agent."""
 
     agent: str = Field(default="", description="Name of the Agent entity this deployment is for.")
+    gateway_read_timeout_seconds: GatewayReadTimeoutSeconds = None
     config: JsonMap = Field(
         default_factory=dict,
         description="Resolved agent config used by the deployment.",
@@ -402,7 +512,7 @@ class AgentDeployment(EntityMetadata):
     deployment_mode: DeploymentMode = Field(default="subprocess", description="Runtime backend.")
     endpoint: str = Field(default="", description="Subprocess loopback endpoint.")
     endpoints: list[Endpoint] = Field(default_factory=list, description="Routable endpoints for container modes.")
-    image: str = Field(default="", description="Container image for docker/k8s/openshell modes.")
+    image: str = Field(default="", description="Container image for docker/k8s/openshell/opensandbox modes.")
     use_image_entrypoint: bool = Field(
         default=False,
         description="Container modes only: preserve the image ENTRYPOINT/CMD.",
@@ -452,16 +562,11 @@ class RegisterAgentRequest(BaseModel):
         default_factory=_default_post_run_actions, description=POST_RUN_ACTIONS_DESCRIPTION
     )
     config_format: str = Field(
-        default_factory=lambda data: (
-            data["config"].get("config_format", NAT_WORKFLOW_CONFIG_FORMAT)
-            if data.get("config")
-            else NEMO_AGENTS_SPEC_CONFIG_FORMAT
-        ),
+        default_factory=lambda data: data["config"].get("config_format", NEMO_AGENTS_SPEC_CONFIG_FORMAT),
         validate_default=True,
         description=(
-            "Config format identifier. Uses config.config_format when present; otherwise defaults to "
-            "nemo-agents-spec-v1 for an empty config or nat-workflow-v1 for a nonempty config. "
-            "An explicit value must match config.config_format."
+            "Defaults to config.config_format when present, otherwise nemo-agents-spec-v1 (Fabric). "
+            "Specify nat-workflow-v1 for legacy NAT workflows. If both formats are supplied they must match."
         ),
     )
 
@@ -558,18 +663,19 @@ class CreateDeploymentRequest(BaseModel):
     """Request body for ``POST /v2/workspaces/{workspace}/deployments``."""
 
     agent: str = Field(description="Name of the Agent to deploy.")
+    gateway_read_timeout_seconds: GatewayReadTimeoutSeconds = None
     name: str | None = Field(
         default=None,
         description="Optional deployment name.  Auto-generated from agent name + random suffix if omitted.",
     )
     deployment_mode: DeploymentMode = Field(
         default="subprocess",
-        description="Runtime backend: subprocess (default), docker, k8s, or openshell.",
+        description="Runtime backend: subprocess (default), docker, k8s, openshell, or opensandbox.",
     )
     image: str = Field(
         default="",
         description=(
-            "Container image for docker/k8s/openshell modes. When omitted, uses the agent's "
+            "Container image for docker/k8s/openshell/opensandbox modes. When omitted, uses the agent's "
             "reference.container_image, then deployments.default_image. Ignored for subprocess."
         ),
     )
@@ -608,6 +714,7 @@ class DeploymentModeList(BaseModel):
     """Response for ``GET /v2/workspaces/{workspace}/deployment-modes``."""
 
     data: list[DeploymentModeAvailability]
+    supports_redeploy_locks: bool = False
 
     def default_mode(self) -> DeploymentMode | None:
         """The first enabled mode that can run without an explicit image, in ``DeploymentMode`` order."""
@@ -643,6 +750,21 @@ class CreateComputeSpecRequest(ComputeSpecInline):
     """Request body for ``POST /v2/workspaces/{workspace}/compute-specs``."""
 
     name: str = Field(description="Unique compute-spec name within the workspace.")
+
+
+#: A Skill's name: one segment of :data:`ENTITY_REF_PATTERN`, so a run can refer to the Skill, that doesn't
+#: start with a dot, since an agent's harness skips such a folder when it looks for skills.
+SKILL_NAME_PATTERN = r"^[\w\-][\w\-.]*$"
+
+
+class CreateSkillRequest(SkillInline):
+    """Request body for ``POST /v2/workspaces/{workspace}/skills``."""
+
+    name: str = Field(
+        pattern=SKILL_NAME_PATTERN,
+        description="Unique skill name within the workspace. It is the folder an agent finds the skill under: "
+        "letters, digits, `_`, `-` and `.`, not starting with a dot.",
+    )
 
 
 class InvokeAgentRequest(BaseModel):
@@ -745,11 +867,16 @@ SessionPage = Page[AgentSession]
 EnvironmentPage = Page[AgentEnvironment]
 EnvironmentSpecPage = Page[AgentEnvironmentSpec]
 ComputeSpecPage = Page[AgentComputeSpec]
+SkillPage = Page[Skill]
 AgentJobPage = Page[AgentJob]
 AgentJobResultListResponse = HelixJobListResultResponse
 AgentJobResult = HelixJobResultResponse
 AgentJobStatusResponse = HelixJobStatusResponse
 AgentJobLog = HelixJobLog
+
+
+class RedeployLockQueryParams(TypedDict):
+    redeploy_lock_id: str
 
 
 class ListAgentsQueryParams(TypedDict, total=False):

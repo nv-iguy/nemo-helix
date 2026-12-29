@@ -13,6 +13,7 @@ import { TraceMetricBucketParam } from '@nemo/sdk/generated/platform/schema/Trac
 import { PLATFORM_BASE_URL } from '@studio/constants/environment';
 import { agentDeploymentCapabilitiesHandlers } from '@studio/mocks/handlers/agentDeploymentCapabilities';
 import { agentOptimizeJobsHandlers } from '@studio/mocks/handlers/agentOptimizeJobs';
+import { agentSessionsHandlers } from '@studio/mocks/handlers/agentSessions';
 import { customizerHandlers } from '@studio/mocks/handlers/customizer';
 import { deploymentsHandlers } from '@studio/mocks/handlers/deployments';
 import { evaluatorHandlers } from '@studio/mocks/handlers/evaluator';
@@ -21,6 +22,7 @@ import { guardrailsHandlers } from '@studio/mocks/handlers/guardrails';
 import { insightsHandlers } from '@studio/mocks/handlers/insights';
 import { modelsHandlers } from '@studio/mocks/handlers/models';
 import { secretsHandlers } from '@studio/mocks/handlers/secrets';
+import { virtualModelsHandlers } from '@studio/mocks/handlers/virtualModels';
 import { workspacesHandlers } from '@studio/mocks/handlers/workspaces';
 import {
   mockEvaluationSessionsPage,
@@ -55,7 +57,9 @@ const rejectLegacySearchParam = (request: Request) => {
   const hasSearch = Array.from(params.keys()).some(
     (key) => key === 'search' || key.startsWith('search[')
   );
-  if (!hasSearch) return undefined;
+  if (!hasSearch) {
+    return undefined;
+  }
   return HttpResponse.json(
     { detail: "'search' query parameter is no longer supported; use 'filter' instead" },
     { status: 400 }
@@ -111,6 +115,9 @@ const mockAgents = (workspace: unknown) => {
 export const handlers = [
   // Platform liveness probe gating the whole app (PlatformGuard)
   http.get(`${PLATFORM_BASE_URL}/health/live`, () => HttpResponse.json({ status: 'live' })),
+  http.get(`${PLATFORM_BASE_URL}/cluster-info`, () =>
+    HttpResponse.json({ platform_version: '0.10.0', revision: 'dev', architecture: 'linux/amd64' })
+  ),
   http.get(`${PLATFORM_BASE_URL}/apis/auth/discovery`, () =>
     HttpResponse.json({ auth_enabled: false, oidc: null })
   ),
@@ -120,7 +127,9 @@ export const handlers = [
     `${PLATFORM_BASE_URL}/apis/evals/v2/workspaces/:workspace/evaluate/jobs`,
     async ({ request }) => {
       const rejection = rejectLegacySearchParam(request);
-      if (rejection) return rejection;
+      if (rejection) {
+        return rejection;
+      }
       const { metricEvaluationJobsPage } = await import('@studio/mocks/evaluation/v1/evaluations');
       return HttpResponse.json(metricEvaluationJobsPage);
     }
@@ -715,7 +724,11 @@ export const handlers = [
   http.get(`${PLATFORM_BASE_URL}/apis/agents/v2/workspaces/:workspace/jobs/package`, () =>
     HttpResponse.json({ data: [], total: 0 })
   ),
+  http.get(`${PLATFORM_BASE_URL}/apis/agents/v2/workspaces/:workspace/environments`, () =>
+    HttpResponse.json({ data: [] })
+  ),
   ...agentDeploymentCapabilitiesHandlers,
+  ...agentSessionsHandlers,
   http.get(`${PLATFORM_BASE_URL}/apis/agents/v2/workspaces/:workspace/deployments`, () =>
     HttpResponse.json({
       data: [
@@ -774,6 +787,7 @@ export const handlers = [
   ...deploymentsHandlers,
   ...evaluatorHandlers,
   ...modelsHandlers,
+  ...virtualModelsHandlers,
   ...secretsHandlers,
   ...filesetsHandlers,
   ...guardrailsHandlers,

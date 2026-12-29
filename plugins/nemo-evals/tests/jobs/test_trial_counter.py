@@ -18,7 +18,7 @@ from nhx_evals_sdk.agent_eval.runtimes.gym.records import (
     NG_ROLLOUT_INDEX,
     NG_TASK_INDEX,
 )
-from nhx_evals_sdk.agent_eval.runtimes.gym.results import AGENT_NEVER_RAN_ERROR_TYPE
+from nhx_evals_sdk.agent_eval.runtimes.gym.results import AGENT_NEVER_RAN_ERROR_TYPE, EMPTY_CAPTURE_ERROR_TYPE
 from nhx_evals_sdk.agent_eval.trials import AgentEvalTrial, AgentEvalTrialStatus, AgentOutput, TrialError
 
 
@@ -43,7 +43,14 @@ async def test_planned_rollouts_start_pending() -> None:
     reports = Reports()
     await GymTrialCounter(reports, reward_key="reward").planned(6)
 
-    assert (await reports.last()) == {"total": 6, "phases": {"pending": 6}, "rewarded": 0, "reward": None, "errors": {}}
+    assert (await reports.last()) == {
+        "total": 6,
+        "completed": 0,
+        "phases": {"pending": 6},
+        "rewarded": 0,
+        "reward": None,
+        "errors": {},
+    }
 
 
 async def test_finished_rollouts_count_as_succeeded_or_errored_with_their_reward() -> None:
@@ -56,11 +63,42 @@ async def test_finished_rollouts_count_as_succeeded_or_errored_with_their_reward
 
     assert (await reports.last()) == {
         "total": 4,
+        "completed": 3,
         "phases": {"succeeded": 2, "errored": 1, "pending": 1},
         "rewarded": 2,
         "reward": 0.5,
         "errors": {"agent_error": 1},
     }
+
+
+async def test_masked_rollout_is_excluded_from_live_rewards() -> None:
+    reports = Reports()
+    counter = GymTrialCounter(reports, reward_key="score")
+    await counter.finished(
+        [_rollout(0, 0, score=1.0, mask_sample=True, failure_kind="session_lost"), _rollout(1, 0, score=0.0)]
+    )
+
+    report = await reports.last()
+    assert report["rewarded"] == 1
+    assert report["reward"] == 0.0
+    assert report["errors"] == {"session_lost": 1}
+
+
+async def test_externally_scored_rollouts_succeed_without_a_reward_unless_they_hold_no_answer() -> None:
+    reports = Reports()
+    counter = GymTrialCounter(reports, reward_key="reward", scoring="external")
+    answer = {"output": [{"type": "message", "content": [{"text": "212 Fahrenheit"}]}]}
+    await counter.finished(
+        [
+            _rollout(0, 0, reward=0.0, mask_sample=True, response=answer),
+            _rollout(1, 0, reward=0.0, mask_sample=True, response={"output": []}),
+        ]
+    )
+
+    report = await reports.last()
+    assert report["phases"] == {"succeeded": 1, "errored": 1}
+    assert report["rewarded"] == 0
+    assert report["errors"] == {EMPTY_CAPTURE_ERROR_TYPE: 1}
 
 
 async def test_a_rollout_whose_agent_never_ran_counts_as_failed_like_its_final_trial() -> None:
@@ -128,11 +166,18 @@ async def test_rollouts_unfinished_when_collection_stops_count_as_cancelled() ->
     reports = Reports()
     counter = GymTrialCounter(reports, reward_key="reward")
     await counter.planned(3)
-    await counter.finished([_rollout(0, 0, reward=1.0)])
+    await counter.finished(
+        [
+            _rollout(0, 0, reward=1.0),
+            _rollout(0, 1, _ng_failure_class="cancelled", _ng_omitted_rollout=True, _ng_dispatch_drained=True),
+        ]
+    )
+    assert (await reports.last())["phases"] == {"succeeded": 1, "pending": 2}
 
     await counter.stopped()
 
     assert (await reports.last())["phases"] == {"succeeded": 1, "cancelled": 2}
+    assert (await reports.last())["errors"] == {}
 
 
 @pytest.mark.parametrize("reward", [True, "1.0", float("nan"), None])
@@ -224,6 +269,7 @@ async def test_a_runner_trial_fails_when_it_reports_an_error_or_failed_status_li
 
     assert await reports.last() == {
         "total": 4,
+        "completed": 3,
         "phases": {"succeeded": 1, "errored": 2, "pending": 1},
         "rewarded": 0,
         "reward": None,
@@ -242,3 +288,27 @@ async def test_a_gym_record_without_a_task_index_is_not_counted_as_the_final_eva
     await counter.finished([{"reward": 1.0}, {NG_TASK_INDEX: True, "reward": 1.0}, _rollout(0, 0, reward=1.0)])
 
     assert (await reports.last())["phases"] == {"succeeded": 1}
+
+
+@pytest.mark.parametrize("scoring", ["gym", "external"])
+async def test_execute_only_progress_selects_only_verified_scores(scoring):
+    reports = Reports()
+    counter = GymTrialCounter(reports, reward_key="score", scoring=scoring)
+    answer = {
+        "response": {"output": "Paris"},
+        "execute_only": True,
+        "score": 0.8,
+        "reward_components": {"correctness": 0.6},
+    }
+    await counter.finished(
+        [
+            _rollout(0, 0, **answer),
+            _rollout(1, 0, reward=0.0, **answer),
+            _rollout(2, 0, _ng_failure_class="environment_protocol_violation", _ng_failure_type="InvalidRolloutResult"),
+        ]
+    )
+    report = await reports.last()
+    assert report["phases"] == {"succeeded": 2, "errored": 1}
+    assert report["errors"] == {"environment_protocol_violation": 1}
+    assert report["rewarded"] == (1 if scoring == "gym" else 0)
+    assert report["reward"] == (0.8 if scoring == "gym" else None)

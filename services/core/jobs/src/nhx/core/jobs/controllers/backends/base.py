@@ -16,12 +16,12 @@ from typing import Generic, Literal, Optional, TypeVar
 from urllib.parse import SplitResult, quote, urlsplit
 
 import nhx.common.auth.workload_identity as _workload_identity
-from kubernetes.utils import parse_quantity
 from nemo_helix_plugin.client.client import NemoClient
 from nemo_helix_plugin.client.errors import NemoClientError
 from nemo_helix_plugin.client.errors import NotFoundError as ClientNotFoundError
 from nemo_helix_plugin.jobs import execution_profiles as _execution_profiles
 from nemo_helix_plugin.jobs.client import JobsClient
+from nemo_helix_plugin.jobs.constants import NHX_JOB_LAUNCHER_TASK_IO_OTLP_LOGS_ENDPOINT_ENVVAR
 from nemo_helix_plugin.jobs.schemas import HelixJobStatus
 from nemo_helix_plugin.jobs.types import HelixJobStepResponse, HelixJobStepWithContext
 from nemo_helix_plugin.refs import parse_entity_ref
@@ -71,6 +71,8 @@ from nhx.core.jobs.entities import get_step_spec_name, is_final_platform_step
 from pydantic import BaseModel, model_validator
 
 logger = logging.getLogger(__name__)
+# Steps in these states must not have a running workload.
+STOPPED_STEP_STATUSES = frozenset((*HelixJobStatus.terminals(), HelixJobStatus.PAUSED))
 CANCELLED_WORKLOAD_BATCH_SIZE = 5
 CANCELLED_WORKLOAD_BUDGET_SECONDS = 2
 
@@ -102,6 +104,37 @@ RESERVED_MANAGED_JOB_AUTH_ENVIRONMENT_VARIABLE_NAMES: frozenset[str] = frozenset
         NHX_PRINCIPAL_ENVVAR,
         NEMO_JOB_SECRETS_ENVVAR,
     }
+)
+
+NHX_JOB_LAUNCHER_OTLP_LOGS_ENDPOINT_ENVVAR = "NHX_JOB_LAUNCHER_OTLP_LOGS_ENDPOINT"
+NHX_JOB_LAUNCHER_OTLP_LOGS_SOCKET_PATH_ENVVAR = "NHX_JOB_LAUNCHER_OTLP_LOGS_SOCKET_PATH"
+NHX_JOB_LAUNCHER_OTLP_LOGS_TRANSPORT_ENVVAR = "NHX_JOB_LAUNCHER_OTLP_LOGS_TRANSPORT"
+
+JOB_RUNTIME_SERVICE_NAMES = ("auth", "jobs", "files", "models", "secrets")
+
+
+def job_runtime_service_url_envvar(service_name: str) -> str:
+    """Return the env var name a job runtime reads for a platform service's URL."""
+    return f"NHX_{service_name.upper()}_URL"
+
+
+# Platform endpoints the backends inject (``get_job_runtime_shared_envvars``, ``to_shared_envvars`` and the
+# launcher OTLP logs settings). The launcher sends the step's credentials to these, so a step must not override them.
+RESERVED_MANAGED_JOB_PLATFORM_ENDPOINT_ENVIRONMENT_VARIABLE_NAMES: frozenset[str] = frozenset(
+    {
+        "NHX_BASE_URL",
+        "NHX_ADVERTISED_BASE_URL",
+        *(job_runtime_service_url_envvar(service_name) for service_name in JOB_RUNTIME_SERVICE_NAMES),
+        NHX_JOB_LAUNCHER_OTLP_LOGS_ENDPOINT_ENVVAR,
+        NHX_JOB_LAUNCHER_OTLP_LOGS_SOCKET_PATH_ENVVAR,
+        NHX_JOB_LAUNCHER_OTLP_LOGS_TRANSPORT_ENVVAR,
+    }
+)
+
+RESERVED_MANAGED_JOB_ENVIRONMENT_VARIABLE_NAMES = (
+    RESERVED_MANAGED_JOB_AUTH_ENVIRONMENT_VARIABLE_NAMES
+    | RESERVED_MANAGED_JOB_PLATFORM_ENDPOINT_ENVIRONMENT_VARIABLE_NAMES
+    | {NHX_JOB_LAUNCHER_TASK_IO_OTLP_LOGS_ENDPOINT_ENVVAR}
 )
 
 RESERVED_MANAGED_JOB_ENVIRONMENT_VARIABLE_PREFIXES: tuple[str, ...] = (
@@ -136,15 +169,9 @@ RESERVED_JOB_ENVIRONMENT_VARIABLE_NAMES: frozenset[str] = (
             JOB_LOGS_ENDPOINT_ENVVAR,
             # Platform shared envvars (to_shared_envvars with NHX_ prefix)
             NHX_CONFIG_WARNINGS_DISABLED_ENV_VAR,
-            "NHX_AUTH_URL",
-            "NHX_BASE_URL",
-            "NHX_JOBS_URL",
-            "NHX_FILES_URL",
-            "NHX_MODELS_URL",
-            "NHX_SECRETS_URL",
         }
     )
-    | RESERVED_MANAGED_JOB_AUTH_ENVIRONMENT_VARIABLE_NAMES
+    | RESERVED_MANAGED_JOB_ENVIRONMENT_VARIABLE_NAMES
 )
 
 
@@ -154,7 +181,7 @@ def find_reserved_managed_job_environment_variable_names(env_names: Iterable[str
         {
             name
             for name in env_names
-            if name in RESERVED_MANAGED_JOB_AUTH_ENVIRONMENT_VARIABLE_NAMES
+            if name in RESERVED_MANAGED_JOB_ENVIRONMENT_VARIABLE_NAMES
             or name.startswith(RESERVED_MANAGED_JOB_ENVIRONMENT_VARIABLE_PREFIXES)
         }
     )
@@ -196,11 +223,6 @@ def validate_step_environment(environment: Iterable[HelixJobEnvironmentVariable]
         raise ValueError(f"{source} must not contain '=' or NUL: {unsafe}")
 
 
-NHX_JOB_LAUNCHER_OTLP_LOGS_ENDPOINT_ENVVAR = "NHX_JOB_LAUNCHER_OTLP_LOGS_ENDPOINT"
-NHX_JOB_LAUNCHER_OTLP_LOGS_SOCKET_PATH_ENVVAR = "NHX_JOB_LAUNCHER_OTLP_LOGS_SOCKET_PATH"
-NHX_JOB_LAUNCHER_OTLP_LOGS_TRANSPORT_ENVVAR = "NHX_JOB_LAUNCHER_OTLP_LOGS_TRANSPORT"
-
-
 @dataclass(frozen=True)
 class OtlpLogsEndpointConfig:
     endpoint: str
@@ -218,9 +240,18 @@ class OtlpLogsEndpointConfig:
 
 
 class JobUpdate(BaseModel):
+    """A backend status update.
+
+    ``status_details["links"]`` may contain a list of ``{"label": str, "url": str}``
+    entries for the Job details page. Omitting the key keeps the saved links for
+    the step. A supplied list replaces them; an empty list clears them.
+    """
+
     status: HelixJobStatus
     status_details: dict | None = None
     error_details: dict | None = None
+    # Internal placement identity, not written to step status.
+    placement_task_id: str | None = None
 
 
 class JobExecutionProfileConfig(_execution_profiles.JobExecutionProfileConfig):
@@ -246,7 +277,8 @@ class JobExecutionProfileConfig(_execution_profiles.JobExecutionProfileConfig):
 
 
 _DEFAULT_TASK_IMAGE_NAME = "nhx-tasks"
-JOB_RUNTIME_SERVICE_NAMES = ("auth", "jobs", "files", "models", "secrets")
+# The platform API image ships the jobs-launcher at the default launcher_tool_path.
+_DEFAULT_LAUNCHER_IMAGE_NAME = "nhx-api"
 
 
 def resolve_task_image(container_image: str | None, default_task_image: str | None) -> str:
@@ -262,6 +294,14 @@ def resolve_task_image(container_image: str | None, default_task_image: str | No
     return container_image or default_task_image or get_qualified_image(_DEFAULT_TASK_IMAGE_NAME)
 
 
+def resolve_launcher_image(launcher_image: str | None) -> str:
+    """The image to take the jobs-launcher from: the execution profile's ``launcher_image``, else the platform API
+    image derived from platform.image_registry / image_tag."""
+    from nemo_helix_plugin.jobs.image import get_qualified_image
+
+    return launcher_image or get_qualified_image(_DEFAULT_LAUNCHER_IMAGE_NAME)
+
+
 def resolve_gpu_job_shm_size(
     executor_resources: ComputeResources | None,
     profile_resources: ComputeResources | None,
@@ -270,6 +310,9 @@ def resolve_gpu_job_shm_size(
     """Pick SHM size for GPU workloads: the larger of the executor and profile shm_size, then 8Gi x GPU count."""
     sizes = [res.shm_size for res in (executor_resources, profile_resources) if res is not None and res.shm_size]
     if sizes:
+        # Lazy: importing ``kubernetes`` costs ~2s of platform startup.
+        from kubernetes.utils import parse_quantity
+
         return max(sizes, key=parse_quantity)
     return f"{8 * max(1, num_gpus)}Gi"
 
@@ -353,7 +396,7 @@ def get_job_runtime_shared_envvars(
     envvars = {"NHX_BASE_URL": base_url}
     for service_name in JOB_RUNTIME_SERVICE_NAMES:
         service_url = platform_config.service_discovery.get(service_name) or base_url
-        envvars[f"NHX_{service_name.upper()}_URL"] = _replace_loopback_address(
+        envvars[job_runtime_service_url_envvar(service_name)] = _replace_loopback_address(
             service_url,
             effective_loopback_address,
         )
@@ -409,13 +452,16 @@ class JobBackend(Generic[ExecutionProviderConfigT, ExecutionProfileConfigT], ABC
     @abstractmethod
     def sync(self, step: HelixJobStepWithContext) -> JobUpdate: ...
 
+    def stop_after_placement_conflict(self, step: HelixJobStepWithContext, update: JobUpdate) -> None:
+        self.sync(step.model_copy(update={"status": HelixJobStatus.CANCELLING}))
+
     @abstractmethod
     def cleanup_steps(self, on_progress: Callable[[], None] | None = None): ...
 
     @abstractmethod
     def shutdown(self): ...
 
-    def reclaim_persistent_storage(self, workspace: str, job: str) -> bool:
+    def reclaim_persistent_storage(self, workspace: str, job: str, *, job_id: str) -> bool:
         """Delete a job's persistent storage. Backends with durable storage override this.
 
         Return True once the storage is gone, and False while its removal is still running, so the
@@ -433,16 +479,25 @@ class JobBackend(Generic[ExecutionProviderConfigT, ExecutionProfileConfigT], ABC
             step: The job step containing the environment variable reference.
         Returns:
             The environment variable to create to inform the job which secrets to fetch.
-            It has the format "ENV_VAR1=workspace/secret_name1,ENV_VAR2=workspace/secret_name2".
+            It has the format "ENV_VAR1=workspace/secret_name1#secret_id1,ENV_VAR2=workspace/secret_name2#secret_id2",
+            with the workspace and name percent-encoded, where each ID is the one the Jobs service recorded when it authorized the job, so the fetcher can refuse a
+            Secret deleted and created again under the name. The ID is empty for the environment-backed default NGC
+            API key. A Secret with no recorded ID (a step authorized before IDs were recorded) has no ``#``, and the
+            fetcher refuses it.
         """
-        env_var_str = ""
-        for envvar in (step.step_spec.environment or []) if step.step_spec else []:
+        if step.step_spec is None:
+            return ""
+        entries: list[str] = []
+        for envvar in step.step_spec.environment or []:
             if envvar.from_secret is not None:
-                if env_var_str != "":
-                    env_var_str += ","
                 secret_ref = parse_entity_ref(envvar.from_secret.name, default_workspace=step.workspace)
-                env_var_str += f"{envvar.name}={secret_ref.workspace}/{secret_ref.name}"
-        return env_var_str
+                key = f"{secret_ref.workspace}/{secret_ref.name}"
+                binding = f"#{step.step_spec.secret_ids[key] or ''}" if key in step.step_spec.secret_ids else ""
+                # Encoded, a configured name's ',', '=', '/', '#', spaces and '$' cannot shift the format's
+                # boundaries or be expanded by Kubernetes in the container's environment.
+                reference = f"{quote(secret_ref.workspace, safe='')}/{quote(secret_ref.name, safe='')}"
+                entries.append(f"{envvar.name}={reference}{binding}")
+        return ",".join(entries)
 
     def get_step(self, job: str, step_name: str, workspace: str, attempt_id: str | None = None) -> HelixJobStepResponse:
         """Fetch the latest state of a job step via the typed Jobs client."""
@@ -466,25 +521,42 @@ class JobBackend(Generic[ExecutionProviderConfigT, ExecutionProfileConfigT], ABC
         except Exception as e:
             raise e
 
-    def check_step_is_terminal(self, job: str, step_name: str, workspace: str, attempt_id: str | None = None) -> bool:
-        """Return True if the job step is terminal (cancelled/error/completed) or the step entity is not found (e.g. 404).
+    def check_step_is_terminal(
+        self,
+        job: str,
+        step_name: str,
+        workspace: str,
+        attempt_id: str | None = None,
+        *,
+        step_id: str | None = None,
+        missing_is_terminal: bool = False,
+    ) -> bool:
+        """Return whether the step is terminal; a missing step, or one with another ``step_id``, is ``missing_is_terminal``.
 
-        Used by cleanup: when the entity is missing (e.g. workspace deleted) but the backend job is terminal and
-        has our labels, we treat as terminal so we can clean up backend resources.
+        Set it only where every workload found is ours: a shared namespace also holds other platforms' workloads.
         """
         try:
             step = self.get_step(job=job, step_name=step_name, workspace=workspace, attempt_id=attempt_id)
+            if step_id is not None and step.id != step_id:
+                return missing_is_terminal
             return step.status in ("cancelled", "error", "completed")
         except ClientNotFoundError:
-            # If the job step entity is not found, we treat it as terminal so cleanup can proceed.
-            return True
+            return missing_is_terminal
         except Exception as e:
             raise RuntimeError(f"Could not fetch job step '{job}/{step_name}' to check if terminal") from e
 
     def cancelled_step_workloads(
         self, workloads: Mapping[str, Mapping[str, str]], on_progress: Callable[[], None] | None = None
     ) -> Iterator[str]:
-        """Select a bounded, rotating batch of exact cancelled-step resources to terminate."""
+        return self._workloads_in_statuses(workloads, frozenset({HelixJobStatus.CANCELLED}), on_progress)
+
+    def _workloads_in_statuses(
+        self,
+        workloads: Mapping[str, Mapping[str, str]],
+        statuses: frozenset[HelixJobStatus],
+        on_progress: Callable[[], None] | None,
+    ) -> Iterator[str]:
+        """Select a bounded, rotating batch by the exact step identity and its current status."""
         identity = (JOB_ID_LABEL, JOB_STEP_NAME_LABEL, JOB_WORKSPACE_ID_LABEL, JOB_ATTEMPT_ID_LABEL, JOB_STEP_ID_LABEL)
         names = sorted(
             name
@@ -510,11 +582,11 @@ class JobBackend(Generic[ExecutionProviderConfigT, ExecutionProfileConfigT], ABC
                     attempt_id=labels[JOB_ATTEMPT_ID_LABEL],
                 )
             except NemoClientError:
-                logger.warning("Could not check step cancellation; will retry", extra={"workload": name}, exc_info=True)
+                logger.warning("Could not check step status; will retry", extra={"workload": name}, exc_info=True)
                 continue
             finally:
                 progress()
-            if step is not None and step.id == labels[JOB_STEP_ID_LABEL] and step.status == HelixJobStatus.CANCELLED:
+            if step is not None and step.id == labels[JOB_STEP_ID_LABEL] and step.status in statuses:
                 yield name
 
     def check_job_persistent_storage_cleanup_allowed(
@@ -643,11 +715,10 @@ class JobBackend(Generic[ExecutionProviderConfigT, ExecutionProfileConfigT], ABC
         return (anchor + datetime.timedelta(seconds=ttl_seconds)) < datetime.datetime.now(datetime.timezone.utc)
 
     def check_step_is_stale(self, step: HelixJobStepWithContext) -> bool:
-        """Check if all active tasks for a step have gone stale.
+        """Check if every task of a step has gone stale.
 
-        Returns True if staleness_timeout_seconds is configured
-        in the step lifecycle AND all active tasks have updated_at older than
-        the staleness threshold.
+        Returns True if staleness_timeout_seconds is configured in the step lifecycle, a task is still active,
+        AND no task, finished ones included, was updated within the staleness threshold.
         """
         staleness_timeout = configured_staleness_timeout_seconds(step)
         if not staleness_timeout or staleness_timeout <= 0:
@@ -675,8 +746,12 @@ class JobBackend(Generic[ExecutionProviderConfigT, ExecutionProfileConfigT], ABC
         now = datetime.datetime.now(datetime.timezone.utc)
         threshold = datetime.timedelta(seconds=staleness_timeout)
 
-        for task in active_tasks:
+        # Finished tasks count too: only a multi-node leader reports progress, so when it completes the workers
+        # still look idle, and its completion is the newest update.
+        for task in tasks.data:
             if task.updated_at is None:
+                if task.status != "active":
+                    continue
                 logger.error("Task missing updated_at timestamp", extra={"task": task.name, "step": step.name})
                 return False
             updated_at = task.updated_at

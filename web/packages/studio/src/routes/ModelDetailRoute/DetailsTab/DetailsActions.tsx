@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { getBaseModelsQueryKeyPrefix } from '@nemo/common/src/api/entity-store/useBaseModels';
+import { getBaseModelsChangedQueryKey } from '@nemo/common/src/api/entity-store/useBaseModels';
 import { DeleteConfirmationModal } from '@nemo/common/src/components/DeleteConfirmationModal';
+import { Link } from '@nemo/common/src/components/PrefetchLink';
 import { getURNFromNamedEntityRef } from '@nemo/common/src/namedEntity';
 import {
   getModelsListModelsQueryKey,
@@ -17,7 +18,7 @@ import { useWorkspaceFromPath } from '@studio/hooks/useWorkspaceFromPath';
 import { getNewCustomizationFormRoute, getWorkspaceBaseModelsRoute } from '@studio/routes/utils';
 import { useQueryClient } from '@tanstack/react-query';
 import { type FC, useState } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { useNavigate } from 'react-router';
 
 export interface DetailsActionsProps {
   model: ModelEntity;
@@ -38,7 +39,7 @@ export const DetailsActions: FC<DetailsActionsProps> = ({ model, canDelete }) =>
         queryClient.invalidateQueries({
           queryKey: getModelsListModelsQueryKey(model.workspace, {}),
         }),
-        queryClient.invalidateQueries({ queryKey: getBaseModelsQueryKeyPrefix(model.workspace) }),
+        queryClient.invalidateQueries({ queryKey: getBaseModelsChangedQueryKey(model.workspace) }),
       ]);
       navigate(getWorkspaceBaseModelsRoute(workspace), { replace: true });
       return true;
@@ -47,7 +48,9 @@ export const DetailsActions: FC<DetailsActionsProps> = ({ model, canDelete }) =>
     }
   };
 
-  if (!CUSTOMIZER_ENABLED && !canDelete) return null;
+  if (!CUSTOMIZER_ENABLED && !canDelete) {
+    return null;
+  }
 
   return (
     <Flex gap="density-sm">

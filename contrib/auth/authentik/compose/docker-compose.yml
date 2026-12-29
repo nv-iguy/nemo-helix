@@ -40,6 +40,8 @@ services:
       DOCKER_HOST: unix:///run/docker-proxy/docker.sock
       NHX_CONFIG_FILE_PATH: /etc/nhx/config.yaml
       NHX_CONFIG_WARNINGS_DISABLED: "1"
+      NHX_IMAGE_REGISTRY: ${IMAGE_REGISTRY:-my-registry}
+      NHX_IMAGE_TAG: ${BAKE_TAG:-local}
       NHX_AUTH_POLICY_DECISION_POINT_BASE_URL: http://127.0.0.1:8080
       NHX_AUTH_TOKEN_SIGNING__PRIVATE_KEY_FILE: /var/run/secrets/nemo-helix/workload-token-signing/private-key.pem
       NHX_OIDC_CLIENT_SECRET: ${NHX_OIDC_CLIENT_SECRET:?run contrib/auth/authentik/run.sh prepare-local}
@@ -183,7 +185,7 @@ services:
       - nemo-internal
 
   authentik-server:
-    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2024.12}
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2026.5.4}
     restart: unless-stopped
     command: server
     environment: *authentik-env
@@ -198,7 +200,7 @@ services:
       - nemo-internal
 
   authentik-worker:
-    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2024.12}
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2026.5.4}
     restart: unless-stopped
     command: worker
     environment: *authentik-env
@@ -213,7 +215,7 @@ services:
       - nemo-internal
 
   authentik-blueprint-init:
-    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2024.12}
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2026.5.4}
     # Authentik health can be reported before default blueprints finish, while
     # nemo.yaml depends on their built-in provider flows and scope mappings.
     entrypoint:

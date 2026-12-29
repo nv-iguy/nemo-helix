@@ -16,7 +16,9 @@ from nemo_helix_plugin.intake.types import (
     AtifCreateRequest,
     ChatCompletionsIngestRequest,
     ChatCompletionsIngestResponse,
+    CompareEvaluationsQueryParams,
     DirectSpansIngestRequest,
+    EvaluationCompareResponse,
     EvaluationCreateRequest,
     EvaluationPatchRequest,
     EvaluationResponse,
@@ -130,6 +132,15 @@ def list_evaluations(
 ) -> Paginated[EvaluationResponse]: ...
 
 
+@get(f"{_INTAKE_BASE}/evaluations/compare")
+@abstractmethod
+def compare_evaluations(
+    *,
+    workspace: str | None = None,
+    query_params: CompareEvaluationsQueryParams,
+) -> EvaluationCompareResponse: ...
+
+
 @get(f"{_INTAKE_BASE}/evaluations/{{name}}")
 @abstractmethod
 def get_evaluation(*, workspace: str | None = None, name: str) -> EvaluationResponse: ...
@@ -212,6 +223,11 @@ def get_trace_metrics(
 @get(f"{_INTAKE_BASE}/sessions/{{id}}")
 @abstractmethod
 def get_session(*, workspace: str | None = None, id: str) -> Session: ...
+
+
+@delete(f"{_INTAKE_BASE}/sessions/{{id}}")
+@abstractmethod
+def delete_session(*, workspace: str | None = None, id: str) -> None: ...
 
 
 @post(f"{_INTAKE_BASE}/annotations")

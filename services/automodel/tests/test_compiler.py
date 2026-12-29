@@ -22,16 +22,16 @@ from nhx.automodel.api.v2.jobs.schemas import (
     CustomizationJobOutput,
     DistillationTraining,
     ExportParams,
-    ImageSize,
     LoRAParams,
     ModuleSelectorParams,
     OutputResponse,
     RetrievalParams,
     SFTTraining,
+    ValidationError,
 )
 from nhx.automodel.app.jobs.compiler import _build_file_download_config
 from nhx.automodel.compile import platform_job_config_compiler
-from nhx.automodel.entities.values import CheckpointSelection, OutputNameType
+from nhx.automodel.entities.values import CheckpointSelection, FusedAdamOptions, OutputNameType
 from nhx.automodel.images import get_tasks_image, get_training_image
 from nhx.common.entities.utils import get_random_id
 from nhx.common.jobs.exceptions import HelixJobCompilationError
@@ -136,7 +136,8 @@ def test_compile_training_step_carries_pass2_fields() -> None:
             peft=LoRAParams(rank=8, alpha=32, merge=False, exclude_modules=["*.out_proj"], use_triton=False),
             learning_rate=1e-4,
             adam_eps=1e-6,
-            optimizer="AdamW",
+            optimizer="FusedAdam",
+            fused_adam=FusedAdamOptions(master_weights=True, store_param_remainders=True),
             lr_decay_style="linear",
             attn_implementation="flash_attention_2",
             batch_size=4,
@@ -158,7 +159,12 @@ def test_compile_training_step_carries_pass2_fields() -> None:
     assert cfg["training"]["freeze_modules"] == [{"path": None, "glob": "*.layers.0.*"}]
     assert cfg["training"]["unfreeze_modules"] is None
     assert cfg["model"]["tokenizer_backend"] is None
-    assert cfg["optimizer"]["optimizer_name"] == "AdamW"
+    assert cfg["optimizer"]["optimizer_name"] == "FusedAdam"
+    assert cfg["optimizer"]["fused_adam"] == {
+        "master_weights": True,
+        "store_param_remainders": True,
+        "adam_w_mode": True,
+    }
     assert cfg["optimizer"]["lr_decay_style"] == "linear"
     assert cfg["optimizer"]["eps"] == 1e-6
     assert cfg["model"]["attn_implementation"] == "flash_attention_2"
@@ -407,40 +413,55 @@ def test_compile_training_step_copies_recorded_vision_traits() -> None:
     assert cfg["model"]["checkpoint_model_name"] == "Qwen2_5_VLForConditionalGeneration"
 
 
-def test_compile_training_step_rejects_a_sequence_shorter_than_one_image() -> None:
-    """The patch size comes from the model spec, not a fixed pixels-per-token ratio."""
+def _super_vl_entity(processor_keys: list[str]) -> ModelEntity:
     from nemo_helix_plugin.models.types import ModelSpec
-    from nhx.automodel.app.jobs.training.compiler import compile_training_step
 
     me = _make_mock_model_entity()
     me.spec = ModelSpec.model_construct(
         has_vision_tower=True,
         vision_patch_size=32,
+        vision_processor_keys=processor_keys,
         has_audio_tower=False,
-        checkpoint_model_name="Qwen3VLForConditionalGeneration",
+        checkpoint_model_name="NemotronHForCausalLM",
         head_type="causal_lm",
         chat_template=None,
         moe_config=None,
-        family="qwen3_vl",
         is_chat=True,
         is_embedding_model=False,
     )
-    job_output = CustomizationJobOutput(
+    return me
+
+
+# Nemotron 3.5 Super VL processor_config.json: patch counts, no ``size``.
+_PATCH_COUNT_PROCESSOR = ["patch_size", "min_num_patches", "max_num_patches", "downsample_ratio"]
+
+
+def _vision_job(**training_fields) -> CustomizationJobOutput:
+    return CustomizationJobOutput(
         model="default/test-target",
         dataset="default/my-dataset",
-        training=SFTTraining(
-            recipe="sft",
-            max_seq_length=2048,
-            image_size=ImageSize(longest_edge=2_621_440, shortest_edge=65_536),
-        ),
+        training=SFTTraining(recipe="sft", max_seq_length=8192, **training_fields),
         output=_output(output_type=OutputNameType.MODEL),
     )
 
-    with pytest.raises(HelixJobCompilationError, match="must be larger than the 2560 tokens"):
-        compile_training_step(job_output, base_env=[], me=me)
 
-    job_output.training.max_seq_length = 4096
-    compile_training_step(job_output, base_env=[], me=me)
+def test_processor_arguments_reach_the_training_step() -> None:
+    from nhx.automodel.app.jobs.training.compiler import compile_training_step
+
+    job = _vision_job(processor_arguments={"min_num_patches": 256, "max_num_patches": 2304})
+
+    step = compile_training_step(job, base_env=[], me=_super_vl_entity(_PATCH_COUNT_PROCESSOR))
+
+    assert step.config["model"]["processor_kwargs"] == {"min_num_patches": 256, "max_num_patches": 2304}
+
+
+def test_a_processor_argument_the_processor_does_not_read_is_rejected() -> None:
+    from nhx.automodel.app.jobs.training.compiler import compile_training_step
+
+    job = _vision_job(processor_arguments={"max_pixels": 589_824})
+
+    with pytest.raises(HelixJobCompilationError, match="not read by this model's processor"):
+        compile_training_step(job, base_env=[], me=_super_vl_entity(_PATCH_COUNT_PROCESSOR))
 
 
 def _text_moe_entity(architecture: str) -> ModelEntity:
@@ -485,6 +506,36 @@ def test_compile_training_step_allows_unregistered_text_moe_without_expert_paral
 
     assert cfg["model"]["num_experts"] == 8
     assert cfg["parallelism"]["expert_parallel_size"] is None
+
+
+@pytest.mark.parametrize(
+    ("dispatcher", "num_gpus_per_node", "expert_parallel_size", "rejected"),
+    [("deepep", 4, 8, True), ("deepep", 8, 16, False), ("deepep", 4, 4, False), ("hybridep", 4, 8, False)],
+    ids=["deepep-across-partial-nodes", "deepep-across-full-nodes", "deepep-within-node", "hybridep-across-nodes"],
+)
+def test_validate_for_training_rejects_deepep_across_partial_nodes(
+    dispatcher: str, num_gpus_per_node: int, expert_parallel_size: int, rejected: bool
+) -> None:
+    """DeepEP takes every 8 consecutive ranks as one NVLink domain; HybridEP detects the domain size."""
+    job = CustomizationJobOutput(
+        model="default/test-target",
+        dataset="default/my-dataset",
+        training=SFTTraining(
+            recipe="sft",
+            parallelism={
+                "num_nodes": 2,
+                "num_gpus_per_node": num_gpus_per_node,
+                "expert_parallel_size": expert_parallel_size,
+            },
+            backend={"dispatcher": dispatcher},
+        ),
+        output=_output(output_type=OutputNameType.MODEL),
+    )
+    if not rejected:
+        job.validate_for_training()
+        return
+    with pytest.raises(ValidationError, match="dispatcher 'deepep' cannot split an expert group"):
+        job.validate_for_training()
 
 
 def test_compile_training_step_rejects_registered_text_moe_without_expert_parallel() -> None:

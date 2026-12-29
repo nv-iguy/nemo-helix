@@ -3,6 +3,7 @@
 
 """Signed workload exchange through the merged platform and persisted encrypted Secrets."""
 
+import fcntl
 import json
 import os
 import shutil
@@ -21,11 +22,14 @@ from fastapi import HTTPException
 from nemo_helix_plugin.auth import AuthContext
 from nemo_helix_plugin.entities.client import AsyncEntitiesClient
 from nemo_helix_plugin.secrets.client import SecretsClient
-from nemo_helix_plugin.secrets.types import HelixSecretCreateRequest
+from nemo_helix_plugin.secrets.grants import ReadableSecretsGrant
+from nemo_helix_plugin.secrets.types import HelixSecretCreateRequest, HelixSecretUpdateRequest
 from nemo_helix_plugin.workspaces.client import WorkspacesClient
 from nemo_helix_plugin.workspaces.types import (
     CreateWorkspaceMemberRequest,
+    CreateWorkspaceQueryParams,
     CreateWorkspaceRequest,
+    WorkspaceMemberQueryParams,
 )
 from nhx.common.auth.models import Principal
 from nhx.common.auth.workload_delegations import (
@@ -38,6 +42,7 @@ from nhx.common.auth.workload_delegations import (
 )
 from nhx.common.auth.workload_tokens import (
     issue_service_workload_access_token,
+    issue_subprocess_job_access_token,
     resolve_workload_access_token,
 )
 from nhx.common.config import AuthConfig
@@ -48,6 +53,7 @@ from nhx.core.auth.api.v2.workload_token_exchange import (
     TOKEN_EXCHANGE_GRANT_TYPE,
     DecodedSubjectToken,
     VerifiedWorkloadReference,
+    WorkloadTokenExchangeService,
 )
 from nhx.core.auth.app.embedded_pdp.data import apply_embedded_policy_document
 from nhx.core.auth.app.seeding import run_seeding
@@ -65,20 +71,40 @@ from pydantic import SecretStr
 pytestmark = pytest.mark.integration
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def launcher_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
     go = shutil.which("go")
     if go is None:
         pytest.skip("Go toolchain is required for the launcher/server integration")
     root = Path(__file__).resolve().parents[4]
-    binary = tmp_path_factory.mktemp("secret-launcher") / "jobs-launcher"
-    subprocess.run([go, "build", "-o", str(binary), "."], cwd=root / "services/core/jobs/jobs-launcher", check=True)
+    # A cold build costs about 30 CPU-seconds. Build once per session, not once per xdist
+    # worker: under xdist each worker's base temp sits inside the session's shared one.
+    shared = tmp_path_factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        shared = shared.parent
+    binary = shared / "jobs-launcher"
+    with (shared / "jobs-launcher.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not binary.exists():
+            partial_binary = shared / f"jobs-launcher.{os.getpid()}"
+            subprocess.run(
+                [go, "build", "-o", str(partial_binary), "."],
+                cwd=root / "services/core/jobs/jobs-launcher",
+                check=True,
+            )
+            partial_binary.rename(binary)
     return binary
 
 
 @pytest.mark.parametrize(
     "proof_kind,kind",
-    [("docker", "job"), ("docker", "deployment"), ("kubernetes", "job"), ("kubernetes", "deployment")],
+    [
+        ("docker", "job"),
+        ("docker", "deployment"),
+        ("kubernetes", "job"),
+        ("kubernetes", "deployment"),
+        ("subprocess", "job"),
+    ],
 )
 @pytest.mark.parametrize(
     "outcome",
@@ -87,6 +113,10 @@ def launcher_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "missing-grant",
         "cross-workspace",
         "cross-workspace-allowed",
+        "alias-grant",
+        "undeclared",
+        "recreated",
+        "rotated",
         "scope-denied",
         "tampered",
     ],
@@ -97,8 +127,14 @@ def test_signed_workload_reads_persisted_secret(
     outcome: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    launcher_binary: Path,
+    request: pytest.FixtureRequest,
 ) -> None:
+    if proof_kind == "subprocess" and outcome == "scope-denied":
+        pytest.skip("The subprocess backend mints its token with the workload scope; nothing requests one")
+    # Build (or wait for) the launcher before the platform starts, so the build does not
+    # compete with it for CPU. Only the allowed case runs the launcher, and only with an exchange proof.
+    runs_launcher = outcome == "allowed" and proof_kind != "subprocess"
+    launcher_binary = request.getfixturevalue("launcher_binary") if runs_launcher else None
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     key_file = tmp_path / "workload.pem"
     key_file.write_bytes(
@@ -122,7 +158,6 @@ def test_signed_workload_reads_persisted_secret(
                 scope="platform:read platform:write secrets:read jobs:read",
                 token_private_key_file=str(key_file),
                 token_key_id="local-repro-key",
-                kubernetes_token_review_enabled=proof_kind == "kubernetes",
             ),
         ),
     )
@@ -148,49 +183,66 @@ def test_signed_workload_reads_persisted_secret(
                 policy_decision_point_base_url="http://127.0.0.1",
                 admin_email=TEST_ADMIN_EMAIL,
                 allowed_service_principals=["integration-test"],
-                policy_data_refresh_interval=0.1,
-                bundle_cache_seconds=0.1,
+                # No background refresh during the test. A rebuild holds the event loop for
+                # seconds on a loaded CI runner; at a 0.1 s interval the loop rebuilt without
+                # pause and starved the launcher's requests past --timeout. Grants are
+                # applied with reload_policy() below instead.
+                policy_data_refresh_interval=3600,
             ),
         },
     ) as ctx:
         auth_headers = {"Authorization": "Bearer " + issue_service_workload_access_token(config, service_name="auth")}
         auth_entities = EntityClient(AsyncEntitiesClient.from_client(ctx.async_client.with_headers(auth_headers)))
-        assert ctx.test_client.portal is not None
-        assert ctx.test_client.portal.call(partial(run_seeding, auth_entities))
-        ctx.test_client.portal.call(
-            partial(
-                apply_embedded_policy_document,
-                auth_entities,
-                skip_static_bootstrap=True,
-            )
-        )
+        portal = ctx.test_client.portal
+        assert portal is not None
+
+        def reload_policy() -> None:
+            portal.call(apply_embedded_policy_document)
+
+        assert portal.call(partial(run_seeding, auth_entities))
+        reload_policy()
+        # The explicit reloads replace waiting for the refresh loop to pick up role bindings.
+        no_wait_workspace = CreateWorkspaceQueryParams(wait_role_propagation=False)
+        no_wait_member = WorkspaceMemberQueryParams(wait_role_propagation=False)
         admin = ctx.client.with_headers(auth_headers)
         workspaces = WorkspacesClient.from_client(admin)
         workspace = short_unique_name("workload-secret")
         other = short_unique_name("other-secret")
-        for name in (workspace, other):
-            workspaces.create_workspace(body=CreateWorkspaceRequest(name=name)).data()
-            SecretsClient.from_client(admin).create_secret(
+        secret_values = {workspace: "persisted-value", other: "other-workspace-value"}
+        for name in secret_values:
+            workspaces.create_workspace(body=CreateWorkspaceRequest(name=name), query_params=no_wait_workspace).data()
+        reload_policy()
+        secrets = SecretsClient.from_client(admin)
+        secret_ids = {
+            name: secrets.create_secret(
                 workspace=name,
-                body=HelixSecretCreateRequest(name="credential", value=SecretStr("persisted-value")),
-            ).data()
+                body=HelixSecretCreateRequest(name="credential", value=SecretStr(value)),
+            )
+            .data()
+            .id
+            for name, value in secret_values.items()
+        }
         creator = Principal(
-            id="creator@example.com",
+            id="creator-id",
             email="creator@example.com",
             groups=["runtime-readers"],
+            authz_aliases=["creator-alias"],
         )
         if outcome != "missing-grant":
             workspaces.create_workspace_member(
                 workspace=workspace,
-                body=CreateWorkspaceMemberRequest(principal="runtime-readers", roles=["Viewer"]),
-                query_params={"wait_role_propagation": True},
+                body=CreateWorkspaceMemberRequest(
+                    principal="creator-alias" if outcome == "alias-grant" else "runtime-readers", roles=["Viewer"]
+                ),
+                query_params=no_wait_member,
             ).data()
         if outcome == "cross-workspace-allowed":
             workspaces.create_workspace_member(
                 workspace=other,
                 body=CreateWorkspaceMemberRequest(principal="runtime-readers", roles=["Viewer"]),
-                query_params={"wait_role_propagation": True},
+                query_params=no_wait_member,
             ).data()
+        reload_policy()
         scope = WorkloadDelegationScope(
             workload_workspace=workspace,
             workload_kind=kind,
@@ -211,9 +263,10 @@ def test_signed_workload_reads_persisted_secret(
             proof = "kubernetes-subject-proof"
             proof_hash = None
 
-            async def review_subject(config: AuthConfig, subject_token: str, audience: str) -> DecodedSubjectToken:
-                # TokenReview is the external Kubernetes trust boundary; local
-                # delegation lookup, minting and access-token verification stay real.
+            async def review_subject(
+                self, config: AuthConfig, subject_token: str, audience: str
+            ) -> DecodedSubjectToken:
+                # Stub Kubernetes token validation and keep delegation and minting real.
                 if subject_token != proof or audience != "nemo-helix-workload":
                     raise HTTPException(status_code=401, detail="Invalid workload proof")
                 return DecodedSubjectToken(
@@ -223,9 +276,19 @@ def test_signed_workload_reads_persisted_secret(
                     ),
                 )
 
-            monkeypatch.setattr(
-                "nhx.core.auth.api.v2.workload_token_exchange._decode_kubernetes_subject_token", review_subject
-            )
+            monkeypatch.setattr(WorkloadTokenExchangeService, "decode_subject_token", review_subject)
+        auth_context = AuthContext.from_principal(creator)
+        # Auth signs a delegation's service attributes only for a Job's step.
+        job_fields = {"job_id": "runtime-job", "attempt_id": "attempt-1", "step_id": "step-1"} if kind == "job" else {}
+        if kind == "job":
+            # The Jobs controller grants a step's token the Secrets the step declared.
+            readable = {f"{other}/credential": secret_ids[other]}
+            if outcome != "undeclared":
+                readable[f"{workspace}/credential"] = secret_ids[workspace]
+            auth_context.service_attributes = {
+                "evals": {"build": "b-1"},
+                **ReadableSecretsGrant(readable=readable).service_attributes(),
+            }
         delegation = WorkloadDelegationEntity(
             name=name,
             workspace="system",
@@ -235,29 +298,38 @@ def test_signed_workload_reads_persisted_secret(
             workload_kind=kind,
             workload_id="runtime-instance",
             workload_generation="generation-1",
-            auth_context=AuthContext.from_principal(creator),
+            **job_fields,
+            auth_context=auth_context,
             opaque_subject_token_hash=proof_hash,
             bound_reference_name=bound_reference_name,
             bound_reference_value=bound_reference_value,
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
         )
-        assert ctx.test_client.portal is not None
-        ctx.test_client.portal.call(partial(auth_entities.create, delegation))
-        exchanged = ctx.test_client.post(
-            "/apis/auth/token",
-            data={
-                "grant_type": TOKEN_EXCHANGE_GRANT_TYPE,
-                "client_id": "nemo-helix-workload",
-                "subject_token": proof,
-                "subject_token_type": DOCKER_OPAQUE_WORKLOAD_PROOF_TOKEN_TYPE
-                if proof_kind == "docker"
-                else "urn:ietf:params:oauth:token-type:jwt",
-                "scope": "jobs:read" if outcome == "scope-denied" else "secrets:read",
-            },
-        )
-        print("exchange", outcome, exchanged.status_code, flush=True)
-        assert exchanged.status_code == 200, exchanged.text
-        token = exchanged.json()["access_token"]
+        portal.call(partial(auth_entities.create, delegation))
+        if proof_kind == "subprocess":
+            # The subprocess backend signs its child's token itself, with the same grants, and no exchange.
+            token = issue_subprocess_job_access_token(
+                config,
+                task_id="task-1",
+                submitter=creator,
+                job_id="runtime-job",
+                attempt_id="attempt-1",
+                service_attributes=auth_context.service_attributes,
+            )
+        else:
+            token = _exchange(ctx, proof, proof_kind, outcome)
+        if outcome == "recreated":
+            # A Secret deleted and created again under its name after the token was issued is a different Secret.
+            secrets.delete_secret(workspace=workspace, name="credential")
+            secrets.create_secret(
+                workspace=workspace,
+                body=HelixSecretCreateRequest(name="credential", value=SecretStr("replacement-value")),
+            ).data()
+        if outcome == "rotated":
+            secret_values[workspace] = "rotated-value"
+            secrets.update_secret(
+                workspace=workspace, name="credential", body=HelixSecretUpdateRequest(value=SecretStr("rotated-value"))
+            ).data()
         if outcome == "tampered":
             parts = token.split(".")
             parts[2] = ("A" if parts[2][0] != "A" else "B") + parts[2][1:]
@@ -274,8 +346,7 @@ def test_signed_workload_reads_persisted_secret(
                 flush=True,
             )
             assert control.status_code == 200, control.text
-            assert ctx.test_client.portal is not None
-            resolved = ctx.test_client.portal.call(partial(resolve_workload_access_token, config, token))
+            resolved = portal.call(partial(resolve_workload_access_token, config, token))
             assert resolved is not None
             print(
                 "verified exchanged identity",
@@ -286,7 +357,14 @@ def test_signed_workload_reads_persisted_secret(
                 },
                 flush=True,
             )
+            assert resolved.principal.on_behalf_of == "creator-id"
+            assert resolved.principal.on_behalf_of_email == "creator@example.com"
             assert resolved.principal.on_behalf_of_groups == ["runtime-readers"]
+            assert resolved.principal.on_behalf_of_authz_aliases == [
+                "creator-id",
+                "creator@example.com",
+                "creator-alias",
+            ]
         target = other if outcome.startswith("cross-workspace") else workspace
         response = ctx.test_client.get(
             f"/apis/secrets/v2/workspaces/{target}/secrets/credential/access",
@@ -299,16 +377,52 @@ def test_signed_workload_reads_persisted_secret(
             response.text if response.status_code != 200 else "value retrieved",
             flush=True,
         )
-        assert response.status_code == (
-            200 if outcome in {"allowed", "cross-workspace-allowed"} else 401 if outcome == "tampered" else 403
-        ), response.text
-        if outcome == "allowed":
-            assert response.json()["value"] == "persisted-value"
-            _run_launcher_against_service(ctx, launcher_binary, proof, workspace, tmp_path, creator)
+        # Only a token whose grant lists the Secret reads its value: a Deployment's has no grant.
+        allowed = kind == "job" and outcome in {"allowed", "cross-workspace-allowed", "alias-grant", "rotated"}
+        assert response.status_code == (200 if allowed else 401 if outcome == "tampered" else 403), response.text
+        if allowed:
+            assert response.json()["value"] == secret_values[target]
+        if kind == "job" and outcome == "undeclared":
+            # A Job tells a missing Secret from an undeclared one, so an optional Secret can fall back when absent.
+            missing = ctx.test_client.get(
+                f"/apis/secrets/v2/workspaces/{workspace}/secrets/never-created/access",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert missing.status_code == 404, missing.text
+        if allowed and runs_launcher:
+            assert launcher_binary is not None
+            _run_launcher_against_service(
+                ctx, launcher_binary, proof, workspace, secret_ids[workspace], tmp_path, creator
+            )
+
+
+def _exchange(ctx: ClientContext, proof: str, proof_kind: str, outcome: str) -> str:
+    """The access token the exchange gives a Docker or Kubernetes workload for *proof*."""
+    exchanged = ctx.test_client.post(
+        "/apis/auth/token",
+        data={
+            "grant_type": TOKEN_EXCHANGE_GRANT_TYPE,
+            "client_id": "nemo-helix-workload",
+            "subject_token": proof,
+            "subject_token_type": DOCKER_OPAQUE_WORKLOAD_PROOF_TOKEN_TYPE
+            if proof_kind == "docker"
+            else "urn:ietf:params:oauth:token-type:jwt",
+            "scope": "jobs:read" if outcome == "scope-denied" else "secrets:read",
+        },
+    )
+    print("exchange", outcome, exchanged.status_code, flush=True)
+    assert exchanged.status_code == 200, exchanged.text
+    return exchanged.json()["access_token"]
 
 
 def _run_launcher_against_service(
-    ctx: ClientContext, binary: Path, proof: str | None, workspace: str, tmp_path: Path, creator: Principal
+    ctx: ClientContext,
+    binary: Path,
+    proof: str | None,
+    workspace: str,
+    secret_id: str | None,
+    tmp_path: Path,
+    creator: Principal,
 ) -> None:
     # Bridge real Go HTTP to the in-process services; only discovery's advertised
     # address changes to the temporary listener. Exchange and authorization are real.
@@ -352,38 +466,36 @@ def _run_launcher_against_service(
                 "NHX_BASE_URL": f"http://127.0.0.1:{server.server_port}",
                 "NHX_WORKLOAD_IDENTITY_TOKEN_FILE": str(proof_file),
                 "NHX_ACCESS_TOKEN_FILE": "/missing/ignored-when-workload-selected",
-                "NEMO_JOB_SECRETS": f"TEST_SECRET={workspace}/credential",
+                # The Jobs controller's reference: the Secret's name and the ID recorded when the Job was authorized.
+                "NEMO_JOB_SECRETS": f"TEST_SECRET={workspace}/credential#{secret_id or ''}",
             }
         )
         if proof is None:
             env.pop("NHX_WORKLOAD_IDENTITY_TOKEN_FILE")
             env.pop("NHX_ACCESS_TOKEN_FILE")
             env["NHX_PRINCIPAL"] = creator.model_dump_json(exclude_none=True)
+        child_marker = tmp_path / "child-started"
         check_script = tmp_path / "check-secret.sh"
-        check_script.write_text('test "$TEST_SECRET" = "persisted-value"')
-        result = subprocess.run(
-            [str(binary), "run", "--", "/bin/sh", str(check_script)],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        check_script.write_text(f'touch "{child_marker}" && test "$TEST_SECRET" = "persisted-value"')
+        child = [str(binary), "run", "--", "/bin/sh", str(check_script)]
+        result = subprocess.run(child, env=env, capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, result.stderr
+        assert child_marker.exists()
         assert "persisted-value" not in result.stdout + result.stderr
         # A selected credential failure must stop before child execution.
         proof_file.write_text("invalid-proof")
         if proof is None:
             env.pop("NHX_PRINCIPAL")
-        child_marker = tmp_path / "child-started"
+        denied_child_marker = tmp_path / "denied-child-started"
         result = subprocess.run(
-            [str(binary), "run", "--", "/usr/bin/touch", str(child_marker)],
+            [str(binary), "run", "--", "/usr/bin/touch", str(denied_child_marker)],
             env=env,
             capture_output=True,
             text=True,
             timeout=60,
         )
         assert result.returncode != 0
-        assert not child_marker.exists()
+        assert not denied_child_marker.exists()
     finally:
         server.shutdown()
         thread.join()
@@ -426,8 +538,13 @@ def test_trusted_launcher_reads_granted_secret(launcher_binary: Path, tmp_path: 
             body=CreateWorkspaceMemberRequest(principal=granted_principal, roles=["Viewer"]),
             query_params={"wait_role_propagation": True},
         ).data()
-        SecretsClient.from_client(admin).create_secret(
-            workspace=workspace,
-            body=HelixSecretCreateRequest(name="credential", value=SecretStr("persisted-value")),
-        ).data()
-        _run_launcher_against_service(ctx, launcher_binary, None, workspace, tmp_path, creator)
+        secret_id = (
+            SecretsClient.from_client(admin)
+            .create_secret(
+                workspace=workspace,
+                body=HelixSecretCreateRequest(name="credential", value=SecretStr("persisted-value")),
+            )
+            .data()
+            .id
+        )
+        _run_launcher_against_service(ctx, launcher_binary, None, workspace, secret_id, tmp_path, creator)

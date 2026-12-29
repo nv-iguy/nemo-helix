@@ -81,9 +81,9 @@ describe('FilesetNewRoute', () => {
 
     // Heading + all three radio cards render with their labels and descriptions
     expect(await screen.findByText('Purpose')).toBeInTheDocument();
-    expect(await screen.findByRole('radio', { name: 'Generic' })).toBeInTheDocument();
-    expect(await screen.findByRole('radio', { name: 'Dataset' })).toBeInTheDocument();
-    expect(await screen.findByRole('radio', { name: 'Model' })).toBeInTheDocument();
+    expect(await screen.findByRole('radio', { name: /^Generic/ })).toBeInTheDocument();
+    expect(await screen.findByRole('radio', { name: /^Dataset/ })).toBeInTheDocument();
+    expect(await screen.findByRole('radio', { name: /^Model/ })).toBeInTheDocument();
 
     // The lock-in note should be visible so users know purpose is immutable
     expect(
@@ -96,7 +96,7 @@ describe('FilesetNewRoute', () => {
   it('defaults Purpose selection to Dataset', async () => {
     renderRoute();
 
-    const datasetCard = await screen.findByRole('radio', { name: 'Dataset' });
+    const datasetCard = await screen.findByRole('radio', { name: /^Dataset/ });
     expect(datasetCard).toBeChecked();
   });
 
@@ -123,7 +123,7 @@ describe('FilesetNewRoute', () => {
 
     await user.click(await screen.findByRole('tab', { name: 'External' }));
     await user.click(await screen.findByRole('combobox', { name: 'Secret Key' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'New Secret' }));
+    await user.click(await screen.findByRole('option', { name: 'New Secret' }));
 
     const secretDialog = await screen.findByRole('dialog', { name: 'Create Secret' });
     expect(secretDialog).toBeInTheDocument();
@@ -452,7 +452,7 @@ describe('FilesetNewRoute', () => {
       renderRoute();
 
       // Switch to Generic purpose
-      await user.click(await screen.findByRole('radio', { name: 'Generic' }));
+      await user.click(await screen.findByRole('radio', { name: /^Generic/ }));
       await uploadFile(user, makeJsonlFile());
 
       expect(screen.queryByText(/all quality checks passed/i)).not.toBeInTheDocument();

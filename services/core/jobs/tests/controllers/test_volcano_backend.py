@@ -6,9 +6,12 @@ from types import SimpleNamespace
 from typing import Generator
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from kubernetes import client
 from kubernetes.client.rest import ApiException
+from nemo_helix_plugin.client.errors import NotFoundError as ClientNotFoundError
+from nemo_helix_plugin.jobs.constants import NHX_JOB_LAUNCHER_TASK_IO_OTLP_LOGS_ENDPOINT_ENVVAR
 from nemo_helix_plugin.jobs.spec import StepIngressRule, StepNetwork
 from nhx.common.auth import KUBERNETES_POD_UID_REFERENCE_NAME, AuthContext, reference_delegation_name
 from nhx.common.jobs.constants import (
@@ -64,6 +67,7 @@ from nhx.core.jobs.controllers.backends.workload_tokens import WORKLOAD_DELEGATI
 from pydantic import ValidationError
 
 DEFAULT_STORAGE = KubernetesJobStorageConfig(pvc_name="job-storage-pvc")
+_VJ = "nhx.core.jobs.controllers.backends.kubernetes.volcano_job"
 DEFAULT_JOB_METADATA = KubernetesObjectMetadata(
     labels={"owner": "alpha"}, annotations={"example.com/annotation": "bravo"}
 )
@@ -167,6 +171,8 @@ def volcano_job(
         )
         volcano_job._core_v1 = kubernetes_client_mock["core_v1"]
         volcano_job._custom_v1 = kubernetes_client_mock["custom_v1"]
+        volcano_job._batch_v1 = MagicMock(spec=client.BatchV1Api)
+        volcano_job._batch_v1.list_namespaced_job.return_value = client.V1JobList(items=[])
         yield volcano_job
 
 
@@ -543,6 +549,7 @@ def test_created_step_does_not_ttl_before_backend_acceptance(
     volcano_job._custom_v1.create_namespaced_custom_object.assert_called_once()  # ty: ignore[possibly-unbound-attribute]
 
 
+@pytest.mark.parametrize("task_io_endpoint", [None, "https://collector.example/v1/logs"])
 def test_volcano_job_profile_environment_applied(
     kubernetes_client_mock,
     mock_nemo_client,
@@ -550,10 +557,15 @@ def test_volcano_job_profile_environment_applied(
     mock_platform_config,
     distributed_gpu_execution_provider,
     test_step_pending: HelixJobStepWithContext,
+    task_io_endpoint,
 ):
     """Profile environment (e.g. HOME=/tmp) is applied to scheduled Volcano job pod containers."""
     profile_config = VolcanoJobExecutionProfileConfig(
-        **{**volcano_execution_profile_config.model_dump(), "env": {"HOME": "/tmp"}}
+        **{
+            **volcano_execution_profile_config.model_dump(),
+            "env": {"HOME": "/tmp"},
+            "task_io_otlp_logs_endpoint": task_io_endpoint,
+        }
     )
     with (
         patch("nhx.core.jobs.controllers.backends.kubernetes.common.load_incluster_config"),
@@ -579,6 +591,11 @@ def test_volcano_job_profile_environment_applied(
     env_vars = {env["name"]: env["value"] for env in main_container["env"]}
     assert env_vars.get("HOME") == "/tmp"
     assert env_vars.get("ENV_VAR") == "test_value"
+    assert [
+        env["value"]
+        for env in main_container["env"]
+        if env["name"] == NHX_JOB_LAUNCHER_TASK_IO_OTLP_LOGS_ENDPOINT_ENVVAR
+    ] == [task_io_endpoint or ""]
 
 
 def test_volcano_job_execution_profile_config_rejects_reserved_env_vars():
@@ -751,6 +768,7 @@ def test_volcano_job_nemo_job_secrets_format_same_and_cross_workspace(
                     from_secret=HelixJobSecretEnvironmentVariableRef(name="other-ws/shared-secret"),
                 ),
             ],
+            secret_ids={"default/local-secret": "secret-local", "other-ws/shared-secret": "secret-shared"},
         ),
         status=HelixJobStatus.PENDING,
     )
@@ -764,13 +782,13 @@ def test_volcano_job_nemo_job_secrets_format_same_and_cross_workspace(
     env_vars = {env["name"]: env.get("value") for env in main_container["env"]}
 
     nemo_secrets = env_vars.get(NEMO_JOB_SECRETS_ENVVAR, "")
-    assert "LOCAL_SECRET=default/local-secret" in nemo_secrets
-    assert "CROSS_WORKSPACE_SECRET=other-ws/shared-secret" in nemo_secrets
+    assert "LOCAL_SECRET=default/local-secret#secret-local" in nemo_secrets
+    assert "CROSS_WORKSPACE_SECRET=other-ws/shared-secret#secret-shared" in nemo_secrets
     parts = [p.strip() for p in nemo_secrets.split(",")]
     assert len(parts) == 2
     assert set(parts) == {
-        "LOCAL_SECRET=default/local-secret",
-        "CROSS_WORKSPACE_SECRET=other-ws/shared-secret",
+        "LOCAL_SECRET=default/local-secret#secret-local",
+        "CROSS_WORKSPACE_SECRET=other-ws/shared-secret#secret-shared",
     }
 
 
@@ -1270,7 +1288,7 @@ def test_schedule_with_storage_integration(
 def test_cleanup_steps_by_ttl(volcano_job: VolcanoJobBackend, status):
     """Test job cleanup with one active, one recently completed, one harvestable completed."""
 
-    # Step cleanup proceeds for terminal steps or when the step entity is gone.
+    # Step cleanup proceeds only for terminal steps.
     volcano_job.check_step_is_terminal = MagicMock(return_value=True)  # type: ignore[assignment]
 
     status_key = status.lower()
@@ -1580,7 +1598,7 @@ def test_cleanup_steps_with_multi_step_job_only_first_step_complete(volcano_job:
     volcano_job._execution_profile_config.storage.volume_permissions_image = "busybox"
 
     # Mock check_step_is_terminal: step1 terminal (True), step2 not terminal (False)
-    def check_step_side_effect(job, step_name, workspace, attempt_id=None):
+    def check_step_side_effect(job, step_name, workspace, attempt_id=None, **_):
         return step_name == "step1"
 
     volcano_job.check_step_is_terminal = MagicMock(side_effect=check_step_side_effect)  # type: ignore[assignment]
@@ -1629,7 +1647,7 @@ def test_cleanup_steps_with_multi_step_job_only_first_step_complete(volcano_job:
     # Mock the cleanup_job_persistent_storage function to track if it's called
     from nhx.core.jobs.controllers.backends.kubernetes import common as k8s_common
 
-    with patch.object(k8s_common, "cleanup_job_persistent_storage") as mock_cleanup_storage:
+    with patch.object(k8s_common, "cleanup_workload_persistent_storage") as mock_cleanup_storage:
         # Run cleanup
         volcano_job.cleanup_steps()
 
@@ -1648,10 +1666,10 @@ def test_cleanup_steps_with_multi_step_job_only_first_step_complete(volcano_job:
         # Verify check_step_is_terminal was called for both steps (loop checks all jobs)
         assert volcano_job.check_step_is_terminal.call_count == 2
         volcano_job.check_step_is_terminal.assert_any_call(
-            job="multi-step-job", step_name="step1", workspace="default", attempt_id=None
+            job="multi-step-job", step_name="step1", workspace="default", attempt_id=None, step_id=None
         )
         volcano_job.check_step_is_terminal.assert_any_call(
-            job="multi-step-job", step_name="step2", workspace="default", attempt_id=None
+            job="multi-step-job", step_name="step2", workspace="default", attempt_id=None, step_id=None
         )
 
         # Verify persistent storage cleanup eligibility was checked once for step 1
@@ -1664,94 +1682,48 @@ def test_cleanup_steps_with_multi_step_job_only_first_step_complete(volcano_job:
         mock_cleanup_storage.assert_not_called()
 
 
-def test_cleanup_steps_proceeds_when_entity_not_found(volcano_job: VolcanoJobBackend):
-    """When step/job entities are gone (e.g. workspace deleted) but the backend job is terminal and ours, still clean up.
-
-    check_step_is_terminal returns True when terminal or when the entity is not found (404).
-    """
+def test_cleanup_steps_keeps_finished_job_of_a_step_this_platform_does_not_know(volcano_job: VolcanoJobBackend):
+    """Another platform sharing the namespace owns a finished job whose step is missing here."""
     volcano_job._execution_profile_config.cleanup_completed_jobs_immediately = True
-
-    # Simulate entity-not-found: both return True so cleanup proceeds
-    volcano_job.check_step_is_terminal = MagicMock(return_value=True)  # type: ignore[assignment]
+    volcano_job._execution_profile_config.storage = DEFAULT_STORAGE
+    jobs = MagicMock()
+    jobs.get_job_step.side_effect = ClientNotFoundError(httpx.Response(404, text="missing"))
 
     two_minutes_ago = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=120)
-    mock_job = {
+    other_platform_job = {
         "status": {
             "succeeded": 1,
             "state": {"lastTransitionTime": two_minutes_ago.isoformat(), "phase": "Completed"},
         },
         "metadata": {
-            "name": "orphan-step-job",
+            "name": "other-platform-job",
             "labels": {
                 JOB_MANAGED_BY_LABEL: JOB_MANAGED_BY_JOBS_CONTROLLER,
-                JOB_WORKSPACE_ID_LABEL: "deleted-workspace",
-                JOB_ID_LABEL: "orphan-job",
-                JOB_STEP_NAME_LABEL: "step1",
-            },
-        },
-    }
-
-    volcano_job._custom_v1.list_namespaced_custom_object.return_value = {"items": [mock_job]}  # type: ignore[invalid-assignment]
-
-    volcano_job.cleanup_steps()
-
-    # Should still delete the backend job and configmap (entity-not-found is treated as "proceed with cleanup")
-    volcano_job._custom_v1.delete_namespaced_custom_object.assert_called_once()  # type: ignore[possibly-unbound-attribute]
-    call_args = volcano_job._custom_v1.delete_namespaced_custom_object.call_args  # type: ignore[possibly-unbound-attribute]
-    assert call_args.kwargs["name"] == "orphan-step-job"
-
-
-def test_cleanup_steps_proceeds_when_job_entity_not_found_with_persistent_storage(volcano_job: VolcanoJobBackend):
-    """When job entity is not found (404) but backend job is completed and uses persistent storage, still run full cleanup.
-
-    check_job_persistent_storage_cleanup_allowed returns True when cleanup should proceed.
-    """
-    volcano_job._execution_profile_config.cleanup_completed_jobs_immediately = True
-    volcano_job._execution_profile_config.storage = MagicMock()
-    volcano_job._execution_profile_config.storage.pvc_name = "job-storage-pvc"
-    volcano_job._execution_profile_config.storage.volume_permissions_image = "busybox"
-
-    volcano_job.check_step_is_terminal = MagicMock(return_value=True)  # type: ignore[assignment]
-    volcano_job.check_job_persistent_storage_cleanup_allowed = MagicMock(return_value=True)  # type: ignore[assignment]
-
-    two_minutes_ago = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=120)
-    mock_job = {
-        "status": {
-            "succeeded": 1,
-            "state": {"lastTransitionTime": two_minutes_ago.isoformat(), "phase": "Completed"},
-        },
-        "metadata": {
-            "name": "orphan-job-with-storage",
-            "labels": {
-                JOB_MANAGED_BY_LABEL: JOB_MANAGED_BY_JOBS_CONTROLLER,
-                JOB_WORKSPACE_ID_LABEL: "deleted-workspace",
-                JOB_ID_LABEL: "orphan-job",
+                JOB_WORKSPACE_ID_LABEL: "default",
+                JOB_ID_LABEL: "other-job",
                 JOB_STEP_NAME_LABEL: "step1",
                 JOB_USES_PERSISTENT_STORAGE_LABEL: "true",
             },
         },
     }
-
-    volcano_job._custom_v1.list_namespaced_custom_object.return_value = {"items": [mock_job]}  # type: ignore[invalid-assignment]
-
-    from nhx.core.jobs.controllers.backends.kubernetes import volcano_job as volcano_job_module
-
-    with patch.object(volcano_job_module, "cleanup_job_persistent_storage") as mock_cleanup_storage:
+    custom_v1 = MagicMock()
+    custom_v1.list_namespaced_custom_object.return_value = {"items": [other_platform_job]}
+    cleanup_effects: list[str] = []
+    custom_v1.delete_namespaced_custom_object.side_effect = lambda **_: cleanup_effects.append("job")
+    with (
+        patch.object(volcano_job, "_jobs", jobs),
+        patch.object(volcano_job, "_custom_v1", custom_v1),
+        patch(f"{_VJ}.cleanup_workload_persistent_storage", side_effect=lambda **_: cleanup_effects.append("storage")),
+    ):
         volcano_job.cleanup_steps()
 
-        # Backend job and configmap are deleted
-        volcano_job._custom_v1.delete_namespaced_custom_object.assert_called_once()  # type: ignore[possibly-unbound-attribute]
-        call_args = volcano_job._custom_v1.delete_namespaced_custom_object.call_args  # type: ignore[possibly-unbound-attribute]
-        assert call_args.kwargs["name"] == "orphan-job-with-storage"
-        # Persistent storage is also cleaned (job not found is treated as terminal)
-        mock_cleanup_storage.assert_called_once()
+    assert cleanup_effects == []
 
 
 # ---------------------------------------------------------------------------
 # Image-pull backoff
 # ---------------------------------------------------------------------------
 
-_VJ = "nhx.core.jobs.controllers.backends.kubernetes.volcano_job"
 # The decision lives in common, shared with the Kubernetes backend.
 _COMMON = "nhx.core.jobs.controllers.backends.kubernetes.common"
 

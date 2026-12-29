@@ -69,6 +69,13 @@ paths:
         schema:
           type: string
           title: Workspace
+      - name: redeploy_lock_id
+        in: query
+        required: false
+        schema:
+          title: Redeploy Lock Id
+          type: string
+          format: uuid
       requestBody:
         required: true
         content:
@@ -215,6 +222,119 @@ paths:
         schema:
           type: string
           title: Name
+      - name: redeploy_lock_id
+        in: query
+        required: false
+        schema:
+          title: Redeploy Lock Id
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /apis/agents/v2/workspaces/{workspace}/agents/{name}/redeploy-locks/{lock_id}:
+    put:
+      tags:
+      - Agents
+      summary: Acquire Redeploy Lock
+      description: Acquire the lock or take over an expired lease.
+      operationId: acquire_redeploy_lock_apis_agents_v2_workspaces__workspace__agents__name__redeploy_locks__lock_id__put
+      parameters:
+      - name: workspace
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Workspace
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      - name: lock_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Lock Id
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    patch:
+      tags:
+      - Agents
+      summary: Renew Redeploy Lock
+      description: Extend the current owner's unexpired lease.
+      operationId: renew_redeploy_lock_apis_agents_v2_workspaces__workspace__agents__name__redeploy_locks__lock_id__patch
+      parameters:
+      - name: workspace
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Workspace
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      - name: lock_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Lock Id
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    delete:
+      tags:
+      - Agents
+      summary: Release Redeploy Lock
+      description: Release only the lock held by this redeploy invocation.
+      operationId: release_redeploy_lock_apis_agents_v2_workspaces__workspace__agents__name__redeploy_locks__lock_id__delete
+      parameters:
+      - name: workspace
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Workspace
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      - name: lock_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Lock Id
       responses:
         '204':
           description: Successful Response
@@ -419,6 +539,13 @@ paths:
         schema:
           type: string
           title: Workspace
+      - name: redeploy_lock_id
+        in: query
+        required: false
+        schema:
+          title: Redeploy Lock Id
+          type: string
+          format: uuid
       requestBody:
         required: true
         content:
@@ -550,6 +677,13 @@ paths:
         schema:
           type: string
           title: Name
+      - name: redeploy_lock_id
+        in: query
+        required: false
+        schema:
+          title: Redeploy Lock Id
+          type: string
+          format: uuid
       responses:
         '204':
           description: Successful Response
@@ -623,10 +757,9 @@ paths:
           title: Name
       responses:
         '200':
-          description: Successful Response
+          description: Server-sent events, one per log line.
           content:
-            application/json:
-              schema: {}
+            text/event-stream: {}
         '422':
           description: Validation Error
           content:
@@ -2827,6 +2960,157 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /apis/agents/v2/workspaces/{workspace}/skills:
+    post:
+      tags:
+      - Agent Skills
+      summary: Create Skill
+      description: Create a Skill. A source FileSet named without a workspace is the
+        skill's own workspace's.
+      operationId: create_skill_apis_agents_v2_workspaces__workspace__skills_post
+      parameters:
+      - name: workspace
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[\w\-\+.@:]+$
+          title: Workspace
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSkillRequest'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Skill'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    get:
+      tags:
+      - Agent Skills
+      summary: List Skills
+      description: List Skills in the workspace.
+      operationId: list_skills_apis_agents_v2_workspaces__workspace__skills_get
+      parameters:
+      - name: workspace
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Workspace
+      - name: sort
+        in: query
+        required: false
+        schema:
+          type: string
+          default: -created_at
+          title: Sort
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          description: Page number.
+          default: 1
+          title: Page
+        description: Page number.
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 100
+          minimum: 1
+          description: Page size.
+          default: 20
+          title: Page Size
+        description: Page size.
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NemoListResponse_Skill_'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /apis/agents/v2/workspaces/{workspace}/skills/{name}:
+    get:
+      tags:
+      - Agent Skills
+      summary: Get Skill
+      description: Get a Skill by name.
+      operationId: get_skill_apis_agents_v2_workspaces__workspace__skills__name__get
+      parameters:
+      - name: workspace
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Workspace
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Skill'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    delete:
+      tags:
+      - Agent Skills
+      summary: Delete Skill
+      description: Delete a Skill by name. The files its source names are left as
+        they are.
+      operationId: delete_skill_apis_agents_v2_workspaces__workspace__skills__name__delete
+      parameters:
+      - name: workspace
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Workspace
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
 components:
   schemas:
     Agent:
@@ -2844,10 +3128,9 @@ components:
         config_format:
           type: string
           title: Config Format
-          description: platform-internal schema version tag for the agent config dict.
-            `nat-workflow-v1` is the default legacy NAT workflow format; `nemo-agents-spec-v1`
-            identifies the Platform-owned agent.yaml spec format.
-          default: nat-workflow-v1
+          description: Agent config format. Use `nemo-agents-spec-v1` for Fabric or
+            `nat-workflow-v1` for legacy NAT.
+          default: nemo-agents-spec-v1
         context_schema:
           title: Context Schema
           description: 'JSON Schema the per-run `context` of an execute job must match.
@@ -2855,20 +3138,6 @@ components:
             reject unknown keys. Omit to accept any context.'
           additionalProperties: true
           type: object
-        name:
-          type: string
-          title: Name
-          description: Entity name within the workspace
-          default: ''
-        workspace:
-          type: string
-          pattern: ^[\w\-\+.@:]+$
-          title: Workspace
-          description: Workspace identifier
-        project:
-          title: Project
-          description: The name of the project associated with this entity.
-          type: string
         default_input:
           title: Default Input
           description: Prompt an execute job uses when its request omits `input`.
@@ -2901,6 +3170,20 @@ components:
           description: Set when the agent is of a plugin-managed agent type. Its attributes
             are derived from the installed type whenever the agent is read or run,
             not stored. List installed types with `nemo agents types`.
+        name:
+          type: string
+          title: Name
+          description: Entity name within the workspace
+          default: ''
+        workspace:
+          type: string
+          pattern: ^[\w\-\+.@:]+$
+          title: Workspace
+          description: Workspace identifier
+        project:
+          title: Project
+          description: The name of the project associated with this entity.
+          type: string
         id:
           type: string
           title: Id
@@ -3072,6 +3355,15 @@ components:
           title: Agent
           description: Name of the Agent entity this deployment is for.
           default: ''
+        gateway_read_timeout_seconds:
+          type:
+          - integer
+          - 'null'
+          title: Gateway Read Timeout Seconds
+          description: Maximum seconds between upstream reads. When unset, use the
+            gateway default.
+          maximum: 1.7976931348623157e+308
+          minimum: 1.0
         config:
           additionalProperties: true
           type: object
@@ -3141,10 +3433,11 @@ components:
           - docker
           - k8s
           - openshell
+          - opensandbox
           title: Deployment Mode
           description: Runtime backend for this deployment. 'subprocess' (default)
-            reads the loopback 'endpoint'; 'docker'/'k8s'/'openshell' read the projected
-            'endpoints'.
+            reads the loopback 'endpoint'; 'docker'/'k8s'/'openshell'/'opensandbox'
+            read the projected 'endpoints'.
           default: subprocess
         endpoint:
           type: string
@@ -3559,10 +3852,9 @@ components:
         config_format:
           type: string
           title: Config Format
-          description: platform-internal schema version tag for the agent config dict.
-            `nat-workflow-v1` is the default legacy NAT workflow format; `nemo-agents-spec-v1`
-            identifies the Platform-owned agent.yaml spec format.
-          default: nat-workflow-v1
+          description: Agent config format. Use `nemo-agents-spec-v1` for Fabric or
+            `nat-workflow-v1` for legacy NAT.
+          default: nemo-agents-spec-v1
         context_schema:
           title: Context Schema
           description: 'JSON Schema the per-run `context` of an execute job must match.
@@ -3572,16 +3864,14 @@ components:
           type: object
       type: object
       title: AgentInline
-      description: "Inline Agent - an agent definition without entity identity.\n\n\
-        The shared shape behind the :class:`Agent` entity: the entity embeds these\n\
-        fields and adds name/workspace, and a field that accepts an agent can take\n\
-        either a ``\"workspace/name\"`` ref string or this model. Lets a caller\n\
-        execute an agent it composes at request time \u2014 models chosen per request,\n\
-        settings scoped to one run \u2014 without first persisting an Agent.\n\nDeliberately\
-        \ as permissive as the entity: consumers impose their own\nrequirements rather\
-        \ than this model narrowing them for everyone. The\n``agents.execute`` job,\
-        \ for example, accepts only ``nemo-agents-spec-v1``\nand rejects a config\
-        \ that is not a valid agent spec."
+      description: 'Agent definition without entity identity.
+
+
+        Jobs can accept this inline instead of a registered agent reference.
+
+        Each consumer validates the formats it supports. For example, the
+
+        execute job accepts only Fabric agents.'
     AgentSession:
       properties:
         name:
@@ -3770,6 +4060,16 @@ components:
           type: array
           title: Principal On Behalf Of Authz Aliases
           description: Alternate trusted identifiers for the on-behalf-of principal
+        service_attributes:
+          additionalProperties:
+            additionalProperties:
+              $ref: '#/components/schemas/JsonValue'
+            type: object
+          type: object
+          title: Service Attributes
+          description: Attributes the creating platform service set, by service name.
+            Signed into the workload access tokens of the Job it created, in the nhx_service_attributes
+            claim
       type: object
       required:
       - principal_id
@@ -3839,6 +4139,15 @@ components:
           type: string
           title: Agent
           description: Name of the Agent to deploy.
+        gateway_read_timeout_seconds:
+          type:
+          - integer
+          - 'null'
+          title: Gateway Read Timeout Seconds
+          description: Maximum seconds between upstream reads. When unset, use the
+            gateway default.
+          maximum: 1.7976931348623157e+308
+          minimum: 1.0
         name:
           title: Name
           description: Optional deployment name.  Auto-generated from agent name +
@@ -3851,14 +4160,16 @@ components:
           - docker
           - k8s
           - openshell
+          - opensandbox
           title: Deployment Mode
-          description: 'Runtime backend: subprocess (default), docker, k8s, or openshell.'
+          description: 'Runtime backend: subprocess (default), docker, k8s, openshell,
+            or opensandbox.'
           default: subprocess
         image:
           type: string
           title: Image
-          description: Container image for docker/k8s/openshell modes. When omitted,
-            uses the agent's reference.container_image, then deployments.default_image.
+          description: Container image for docker/k8s/openshell/opensandbox modes.
+            When omitted, uses the agent's reference.container_image, then deployments.default_image.
             Ignored for subprocess.
           default: ''
         use_image_entrypoint:
@@ -4020,6 +4331,30 @@ components:
       - deployment_id
       title: CreateSessionRequest
       description: Request body for ``POST /v2/workspaces/{workspace}/sessions``.
+    CreateSkillRequest:
+      properties:
+        description:
+          type: string
+          title: Description
+          description: Human-readable description of the skill.
+          default: ''
+        source:
+          allOf:
+          - $ref: '#/components/schemas/FilesetSkillSource'
+          description: Where the skill's files live.
+        name:
+          type: string
+          pattern: ^[\w\-][\w\-.]*$
+          title: Name
+          description: 'Unique skill name within the workspace. It is the folder an
+            agent finds the skill under: letters, digits, `_`, `-` and `.`, not starting
+            with a dot.'
+      type: object
+      required:
+      - source
+      - name
+      title: CreateSkillRequest
+      description: Request body for ``POST /v2/workspaces/{workspace}/skills``.
     DatetimeFilter:
       additionalProperties: false
       properties:
@@ -4069,6 +4404,7 @@ components:
           - docker
           - k8s
           - openshell
+          - opensandbox
           title: Mode
           description: The deployment mode.
         enabled:
@@ -4095,6 +4431,10 @@ components:
             $ref: '#/components/schemas/DeploymentModeAvailability'
           type: array
           title: Data
+        supports_redeploy_locks:
+          type: boolean
+          title: Supports Redeploy Locks
+          default: false
       type: object
       required:
       - data
@@ -4253,8 +4593,10 @@ components:
       required:
       - eval_config
       title: EvaluateAgentSpec
-      description: "Spec for an agent evaluation job.\n\nField declaration order also\
-        \ drives the auto-generated CLI flag\norder \u2014 keep the most-frequently-set\
+      description: "Spec for the deprecated NAT evaluation job.\n\nFor registered\
+        \ Fabric agents, use ``nemo evals agent-evaluate`` with\nan AgentEval spec\
+        \ and the agent reference in ``target.source.agent``.\n\nField declaration\
+        \ order also drives the auto-generated CLI flag\norder \u2014 keep the most-frequently-set\
         \ knobs first.\n\nAttributes:\n    agent: The agent to evaluate against. \
         \ Accepts either a\n        platform-managed agent reference (``\"name\"``\
         \ or\n        ``\"workspace/name\"``) or a literal HTTP(S) endpoint URL. \
@@ -4268,20 +4610,18 @@ components:
         \ relative\n        to the downloaded fileset's contents.\n    eval_config_fileset:\
         \ Optional fileset reference (``name`` or\n        ``workspace/name``) that\
         \ pre-stages the eval YAML and any\n        sibling files (e.g. dataset).\
-        \  Used by platform-managed\n        submissions where the ``agents.evaluate-agent``\
-        \ function\n        uploads everything before submitting; local CLI runs leave\n\
-        \        this ``None`` and let ``eval_config`` be a real local path.\n   \
-        \ output: Where to put the eval outputs.  Accepts either a local\n       \
-        \ directory path (``./out``, ``/abs/out``, ``~/out``) or an\n        NeMo\
-        \ Helix fileset reference (``\"name\"`` or ``\"workspace/name\"``).\n    \
-        \    Path-shaped values write directly to disk; bare names upload\n      \
-        \  results to the named fileset, creating it on demand.  When\n        ``None``\
-        \ the job writes to ``ctx.storage.persistent /\n        \"results\"`` \u2014\
-        \ the platform-injected persistent volume in\n        container runs, a tempdir\
-        \ under ``$TMPDIR`` for local CLI\n        runs.\n    workspace: NeMo Helix\
-        \ workspace used to scope gateway URL injection,\n        ``--agent`` resolution,\
-        \ and ``--output`` fileset creation\n        when those values are given as\
-        \ bare names."
+        \ Without a fileset, the job\n        must be able to read ``eval_config``\
+        \ on its execution host.\n    output: Where to put the eval outputs.  Accepts\
+        \ either a local\n        directory path (``./out``, ``/abs/out``, ``~/out``)\
+        \ or an\n        NeMo Helix fileset reference (``\"name\"`` or ``\"workspace/name\"\
+        ``).\n        Path-shaped values write directly to disk; bare names upload\n\
+        \        results to the named fileset, creating it on demand.  When\n    \
+        \    ``None`` the job writes to ``ctx.storage.persistent /\n        \"results\"\
+        `` \u2014 the platform-injected persistent volume in\n        container runs,\
+        \ a tempdir under ``$TMPDIR`` for local CLI\n        runs.\n    workspace:\
+        \ NeMo Helix workspace used to scope gateway URL injection,\n        ``--agent``\
+        \ resolution, and ``--output`` fileset creation\n        when those values\
+        \ are given as bare names."
     EvaluateJob:
       properties:
         id:
@@ -4398,18 +4738,23 @@ components:
           type: array
           title: Data
         pagination:
-          allOf:
+          oneOf:
           - $ref: '#/components/schemas/PaginationData'
+          - type: 'null'
           description: Pagination information.
         sort:
+          oneOf:
+          - type: string
+          - type: 'null'
           title: Sort
           description: The field on which the results are sorted.
-          type: string
         filter:
+          oneOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
           title: Filter
           description: Filtering information.
-          additionalProperties: true
-          type: object
       type: object
       required:
       - data
@@ -4509,18 +4854,23 @@ components:
           type: array
           title: Data
         pagination:
-          allOf:
+          oneOf:
           - $ref: '#/components/schemas/PaginationData'
+          - type: 'null'
           description: Pagination information.
         sort:
+          oneOf:
+          - type: string
+          - type: 'null'
           title: Sort
           description: The field on which the results are sorted.
-          type: string
         filter:
+          oneOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
           title: Filter
           description: Filtering information.
-          additionalProperties: true
-          type: object
       type: object
       required:
       - data
@@ -4775,18 +5125,23 @@ components:
           type: array
           title: Data
         pagination:
-          allOf:
+          oneOf:
           - $ref: '#/components/schemas/PaginationData'
+          - type: 'null'
           description: Pagination information.
         sort:
+          oneOf:
+          - type: string
+          - type: 'null'
           title: Sort
           description: The field on which the results are sorted.
-          type: string
         filter:
+          oneOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
           title: Filter
           description: Filtering information.
-          additionalProperties: true
-          type: object
       type: object
       required:
       - data
@@ -4886,18 +5241,23 @@ components:
           type: array
           title: Data
         pagination:
-          allOf:
+          oneOf:
           - $ref: '#/components/schemas/PaginationData'
+          - type: 'null'
           description: Pagination information.
         sort:
+          oneOf:
+          - type: string
+          - type: 'null'
           title: Sort
           description: The field on which the results are sorted.
-          type: string
         filter:
+          oneOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
           title: Filter
           description: Filtering information.
-          additionalProperties: true
-          type: object
       type: object
       required:
       - data
@@ -4915,6 +5275,25 @@ components:
       enum:
       - fileset
       title: FileStorageType
+    FilesetSkillSource:
+      properties:
+        fileset:
+          type: string
+          title: Fileset
+          description: The FileSet that holds the skill, as `workspace/name`, or `name`
+            in the workspace of whatever names this source.
+        path:
+          title: Path
+          description: The folder of the FileSet that holds the skill's `SKILL.md`.
+            Unset, the skill is the whole FileSet.
+          type: string
+      additionalProperties: false
+      type: object
+      required:
+      - fileset
+      title: FilesetSkillSource
+      description: 'Where an agent skill''s files live: a folder of a FileSet that
+        holds a ``SKILL.md``.'
     GatewayProviderBinding:
       properties:
         profile:
@@ -5224,6 +5603,8 @@ components:
         a
 
         control update, an omitted or null value keeps the job''s current value.'
+    JsonValue:
+      title: JsonValue
     LogLine:
       properties:
         timestamp:
@@ -5454,6 +5835,29 @@ components:
       required:
       - data
       title: NemoListResponse_Agent_
+    NemoListResponse_Skill_:
+      properties:
+        data:
+          items:
+            $ref: '#/components/schemas/Skill'
+          type: array
+          title: Data
+        pagination:
+          allOf:
+          - $ref: '#/components/schemas/PaginationData'
+          description: "Pagination metadata \u2014 page, page_size, total_results,\
+            \ etc."
+        sort:
+          title: Sort
+          description: Sort field applied to this result set (e.g. '-created_at').
+          type: string
+        filter:
+          title: Filter
+          description: Filter criteria echoed back from the request.
+      type: object
+      required:
+      - data
+      title: NemoListResponse_Skill_
     PackageAgentInput:
       properties:
         agent:
@@ -5650,18 +6054,23 @@ components:
           type: array
           title: Data
         pagination:
-          allOf:
+          oneOf:
           - $ref: '#/components/schemas/PaginationData'
+          - type: 'null'
           description: Pagination information.
         sort:
+          oneOf:
+          - type: string
+          - type: 'null'
           title: Sort
           description: The field on which the results are sorted.
-          type: string
         filter:
+          oneOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
           title: Filter
           description: Filtering information.
-          additionalProperties: true
-          type: object
       type: object
       required:
       - data
@@ -5761,18 +6170,23 @@ components:
           type: array
           title: Data
         pagination:
-          allOf:
+          oneOf:
           - $ref: '#/components/schemas/PaginationData'
+          - type: 'null'
           description: Pagination information.
         sort:
+          oneOf:
+          - type: string
+          - type: 'null'
           title: Sort
           description: The field on which the results are sorted.
-          type: string
         filter:
+          oneOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
           title: Filter
           description: Filtering information.
-          additionalProperties: true
-          type: object
       type: object
       required:
       - data
@@ -6101,9 +6515,9 @@ components:
         config_format:
           type: string
           title: Config Format
-          description: Config format identifier. Uses config.config_format when present;
-            otherwise defaults to nemo-agents-spec-v1 for an empty config or nat-workflow-v1
-            for a nonempty config. An explicit value must match config.config_format.
+          description: Defaults to config.config_format when present, otherwise nemo-agents-spec-v1
+            (Fabric). Specify nat-workflow-v1 for legacy NAT workflows. If both formats
+            are supplied they must match.
         plugin_managed_agent:
           allOf:
           - $ref: '#/components/schemas/PluginManagedAgentSpec'
@@ -6235,6 +6649,10 @@ components:
           description: Filter to sessions for this deployment ID.
           title: Deployment Id
           type: string
+        status:
+          allOf:
+          - $ref: '#/components/schemas/SessionStatus'
+          description: Filter to sessions in this lifecycle status.
       title: SessionFilter
       type: object
     SessionStatus:
@@ -6246,6 +6664,95 @@ components:
       - closed
       title: SessionStatus
       description: Lifecycle status of an agent session.
+    Skill:
+      properties:
+        description:
+          type: string
+          title: Description
+          description: Human-readable description of the skill.
+          default: ''
+        source:
+          allOf:
+          - $ref: '#/components/schemas/FilesetSkillSource'
+          description: Where the skill's files live.
+        name:
+          type: string
+          title: Name
+          description: Entity name within the workspace
+          default: ''
+        workspace:
+          type: string
+          pattern: ^[\w\-\+.@:]+$
+          title: Workspace
+          description: Workspace identifier
+        project:
+          title: Project
+          description: The name of the project associated with this entity.
+          type: string
+        id:
+          type: string
+          title: Id
+          readOnly: true
+        created_at:
+          title: Created At
+          readOnly: true
+          type: string
+          format: date-time
+        created_by:
+          title: Created By
+          readOnly: true
+          nullable: true
+          type: string
+        updated_at:
+          title: Updated At
+          readOnly: true
+          type: string
+          format: date-time
+        updated_by:
+          title: Updated By
+          readOnly: true
+          nullable: true
+          type: string
+        entity_id:
+          type: string
+          title: Entity Id
+          description: Alias for id for backwards compatibility.
+          readOnly: true
+        parent:
+          title: Parent
+          description: Parent entity ID for nested entities.
+          readOnly: true
+          type: string
+        db_version:
+          type: integer
+          title: Db Version
+          description: Database version of the entity for optimistic locking.
+          readOnly: true
+      type: object
+      required:
+      - source
+      - workspace
+      - id
+      - created_at
+      - created_by
+      - updated_at
+      - updated_by
+      - entity_id
+      - parent
+      - db_version
+      title: Skill
+      description: 'A named agent skill: a pointer to where the skill''s files live.
+
+
+        Entity type: ``agent_skill``
+
+        The entity holds no skill content. Its name is the folder an agent finds the
+        skill under, and its
+
+        ``source`` says where the files are: a run that names the skill copies them
+        from there when it is
+
+        submitted.'
     StringFilter:
       additionalProperties: false
       properties:

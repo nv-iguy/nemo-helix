@@ -14,25 +14,28 @@ for Docker operations so callers never need to shell out manually.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from subprocess import SubprocessError, run
+from typing import Any
 
 import yaml
+from nemo_agents_plugin.agent_config_formats import resolve_agent_config_format
 from nemo_agents_plugin.container.errors import (
     AgentConfigValidationError,
     ContainerToolingUnavailableError,
     ImageBuildError,
     ManagedFileConflictError,
 )
-from nemo_agents_plugin.entities import (
-    NAT_WORKFLOW_CONFIG_FORMAT,
-    NEMO_AGENTS_SPEC_CONFIG_FORMAT,
-)
+from nemo_agents_plugin.entities import NEMO_AGENTS_SPEC_CONFIG_FORMAT
 
 logger = logging.getLogger(__name__)
+
+_DAEMON_ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
 
 ProgressCallback = Callable[[str], None]
 """Sink for human-facing build progress. The CLI passes ``typer.echo``."""
@@ -105,6 +108,77 @@ def docker_build(
 
     emit_progress(on_progress, f"Successfully built {tag}")
     return tag
+
+
+def _registry_manifest(ref: str) -> bytes:
+    return run(
+        ["docker", "buildx", "imagetools", "inspect", ref, "--raw"], capture_output=True, check=True, timeout=120
+    ).stdout
+
+
+def _onbuild_triggers(ref: str) -> list[str]:
+    from python_on_whales import docker
+
+    docker.image.pull(ref, quiet=True)
+    return docker.image.inspect(ref).config.on_build or []
+
+
+def _daemon_platform() -> str:
+    from python_on_whales import docker
+    from python_on_whales.exceptions import DockerException
+
+    try:
+        info = docker.system.info()
+    except DockerException as exc:
+        raise ImageBuildError(f"could not read the Docker daemon platform: {exc}") from exc
+    return f"{info.os_type}/{_DAEMON_ARCHITECTURES.get(info.architecture, info.architecture)}"
+
+
+def _platform_digests(index: dict[str, Any], platforms: list[str]) -> list[str]:
+    digests = []
+    for platform in platforms:
+        os_name, architecture, *variant = platform.split("/")
+        matches = [
+            entry["digest"]
+            for entry in index["manifests"]
+            if (spec := entry.get("platform") or {}).get("os") == os_name
+            and spec.get("architecture") == architecture
+            and (not variant or spec.get("variant") == variant[0])
+        ]
+        if not matches:
+            raise ValueError(f"no manifest for platform {platform}")
+        digests += matches
+    return digests
+
+
+def pin_base_image(url: str, tag: str, platforms: list[str]) -> str:
+    """Return *tag* pinned to the inspected registry digest of ``url:tag``, rejecting ONBUILD triggers.
+
+    BuildKit runs a base image's ONBUILD triggers in the child build, and a
+    trigger can mount any cache id on the shared daemon. The manifest is read
+    from the registry once and its digest is what gets checked and returned, so
+    neither a daemon-local tag nor a retagged registry image can stand in for
+    the checked base. Each of *platforms* is pulled by digest because registry
+    config views drop ``OnBuild``; only ``docker image inspect`` keeps it.
+
+    The build must receive the same explicit *platforms*. For one platform the
+    platform-specific digest is returned, so no builder default can select an
+    uninspected image from the index.
+    """
+    from python_on_whales.exceptions import DockerException
+
+    ref = f"{url}:{tag}"
+    try:
+        raw = _registry_manifest(ref)
+        digest = f"sha256:{hashlib.sha256(raw).hexdigest()}"
+        manifest = json.loads(raw)
+        images = _platform_digests(manifest, platforms) if "manifests" in manifest else [digest]
+        triggers = [trigger for image in images for trigger in _onbuild_triggers(f"{url}@{image}")]
+    except (OSError, SubprocessError, DockerException, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ImageBuildError(f"could not inspect base image {ref}: {exc}") from exc
+    if triggers:
+        raise ValueError(f"base image {ref} declares ONBUILD triggers, which builds on a shared daemon don't allow")
+    return f"{tag}@{images[0] if len(images) == 1 else digest}"
 
 
 def resolve_image_id(tag: str) -> str:
@@ -325,28 +399,42 @@ def _source_checkout_dist_dir() -> Path | None:
         return None
     for parent in Path(next(iter(locations))).resolve().parents:
         if (parent / "pyproject.toml").is_file() and (parent / "plugins").is_dir():
-            dist = parent / "dist"
-            return dist if dist.is_dir() else None
+            return parent / "dist"
     return None
 
 
 def resolve_latest_wheel() -> Path:
     """Return the most recently built wheel in the source checkout's ``dist``."""
-    from nemo_agents_plugin.container.template import WHEEL_ENV, WHEEL_LATEST
+    from nemo_agents_plugin.container.template import WHEEL_BUILD_COMMAND, WHEEL_ENV, WHEEL_LATEST
 
     dist = _source_checkout_dist_dir()
     if dist is None:
         raise ValueError(
-            f"{WHEEL_ENV}={WHEEL_LATEST} needs a source checkout with a 'dist' directory, "
-            "which this install is not. Point it at a wheel path instead."
+            f"{WHEEL_ENV}={WHEEL_LATEST} needs a source checkout, which this install is not. "
+            "Point it at a wheel path instead."
         )
-    wheels = sorted(dist.glob("nemo_helix-*.whl"), key=lambda path: path.stat().st_mtime, reverse=True)
+    wheels = sorted(
+        dist.glob("nemo_helix-*.whl") if dist.is_dir() else [], key=lambda path: path.stat().st_mtime, reverse=True
+    )
     if not wheels:
         raise ValueError(
-            f"{WHEEL_ENV}={WHEEL_LATEST} found no nemo-helix wheels in {dist}. Build one with "
-            "`uv build --package nemo-helix --wheel --out-dir dist`."
+            f"{WHEEL_ENV}={WHEEL_LATEST} found no nemo-helix wheels in {dist}. Build one from the "
+            f"checkout root with `{WHEEL_BUILD_COMMAND}`."
         )
     return wheels[0]
+
+
+def resolve_env_wheel(env: Mapping[str, str] = os.environ) -> Path | None:
+    """Return the wheel ``NEMO_AGENTS_WHEEL`` names, resolving ``LATEST``, or None when unset."""
+    from nemo_agents_plugin.container.template import WHEEL_ENV, WHEEL_LATEST
+
+    from_env = env.get(WHEEL_ENV, "").strip()
+    if not from_env:
+        return None
+    # A real path wins over the sentinel, so a file named LATEST is still usable.
+    if not Path(from_env).exists() and from_env.upper() == WHEEL_LATEST:
+        return resolve_latest_wheel()
+    return Path(from_env)
 
 
 def build_fabric_agent_image(
@@ -371,11 +459,17 @@ def build_fabric_agent_image(
     push: bool = False,
     on_progress: ProgressCallback | None = None,
     wheel: Path | None = None,
+    contract_version: str | None = None,
+    cache_scope: str | None = None,
 ) -> str:
     """Build a Fabric-backed NeMo agent image.
 
     *wheel* installs a local nemo-helix wheel instead of resolving the pinned
     contract version, which is the only way to package from a source checkout.
+
+    *contract_version* pins the image to that published nemo-helix release
+    instead of the build host's installed version. It cannot be combined with
+    a wheel.
 
     This is intentionally separate from ``build_nat_agent_image`` so Fabric
     packaging can grow without inheriting NAT-specific args such as
@@ -383,6 +477,12 @@ def build_fabric_agent_image(
 
     *tag_namespace* prefixes the final reference, supplied or derived, so callers
     that do not own the daemon cannot repoint a reference somebody else owns.
+
+    *cache_scope* gives the rendered Dockerfile its own uv cache mount and pins a
+    base image free of ONBUILD triggers (see :func:`pin_base_image`), so builds
+    sharing a daemon cannot reach each other's cached packages. Without
+    *platforms*, the daemon's platform is resolved once and passed explicitly to
+    both the inspection and the build.
     """
     if pyproject is not None and pyproject.exists():
         context_dir = pyproject.resolve().parent
@@ -421,12 +521,10 @@ def build_fabric_agent_image(
             emit_progress(
                 on_progress, f"warning: ignoring {WHEEL_ENV}={from_env}; --dockerfile decides what is installed"
             )
-        # A real path wins over the sentinel, so a file named LATEST is still usable.
-        elif from_env and not Path(from_env).exists() and from_env.upper() == WHEEL_LATEST:
-            wheel = resolve_latest_wheel()
-            emit_progress(on_progress, f"{WHEEL_ENV}={WHEEL_LATEST} resolved to {wheel.name}")
         elif from_env:
-            wheel = Path(from_env)
+            wheel = resolve_env_wheel()
+            if wheel is not None and from_env.upper() == WHEEL_LATEST:
+                emit_progress(on_progress, f"{WHEEL_ENV}={WHEEL_LATEST} resolved to {wheel.name}")
     if wheel is not None and dockerfile is not None:
         # A supplied Dockerfile installs whatever it wants and never sees the
         # staged wheel, so the wheel must not speak for the version either.
@@ -438,9 +536,15 @@ def build_fabric_agent_image(
         if wheel.suffix != ".whl":
             raise ValueError(f"not a wheel: {wheel}")
 
+    if contract_version is not None and wheel is not None:
+        raise ValueError(
+            f"{WHEEL_ENV} installs {wheel.name} instead of a published release, so it cannot be "
+            f"combined with pinning nemo-helix {contract_version}; unset {WHEEL_ENV}."
+        )
     # A wheel is what the image actually installs, so it — not the build host —
     # decides the version the image advertises and hashes into its id.
-    contract_version = wheel_contract_version(wheel) if wheel is not None else get_contract_version()
+    if contract_version is None:
+        contract_version = wheel_contract_version(wheel) if wheel is not None else get_contract_version()
     if wheel is not None and contract_version != get_contract_version():
         # Not fatal: the wheel is installed instead of the pin, so the pin never resolves.
         emit_progress(
@@ -498,15 +602,20 @@ def build_fabric_agent_image(
             agent_version=agent_version,
             agent_author=agent_author,
             build_env=build_env_for_id,
+            config_format=NEMO_AGENTS_SPEC_CONFIG_FORMAT,
         )
         if tag is None:
             tag = _default_tag_from_meta(meta)
         if tag_namespace:
             tag = f"{tag_namespace}/{tag}"
 
+        build_base_tag = resolved_base_tag
+        if cache_scope:
+            platforms = platforms or [_daemon_platform()]
+            build_base_tag = pin_base_image(resolved_base_url, resolved_base_tag, platforms)
         build_args = {
             "BASE_IMAGE_URL": resolved_base_url,
-            "BASE_IMAGE_TAG": resolved_base_tag,
+            "BASE_IMAGE_TAG": build_base_tag,
             "PYTHON_VERSION": resolved_python,
         }
 
@@ -525,7 +634,7 @@ def build_fabric_agent_image(
             agent_config,
             pyproject,
             base_image_url=resolved_base_url,
-            base_image_tag=resolved_base_tag,
+            base_image_tag=build_base_tag,
             python_version=resolved_python,
             uv_version=resolved_uv,
             allow_root=allow_root,
@@ -536,6 +645,7 @@ def build_fabric_agent_image(
             metadata=meta,
             wheel_filename=staged_wheel.name if staged_wheel else "",
             contract_version=contract_version,
+            cache_scope=cache_scope,
         )
     except BaseException:
         if wheel_was_staged and staged_wheel is not None:
@@ -607,7 +717,7 @@ def build_fabric_agent_image(
             ignore_file.unlink(missing_ok=True)
 
 
-def detect_agent_config_format(agent_config: Path) -> str:
+def detect_agent_config_format(agent_config: Path, *, config_format: str | None = None) -> str:
     try:
         raw = agent_config.read_text(encoding="utf-8")
     except OSError as exc:
@@ -623,10 +733,7 @@ def detect_agent_config_format(agent_config: Path) -> str:
     if not isinstance(data, dict):
         raise ValueError("Agent config root must be a YAML mapping.")
 
-    config_format = data.get("config_format", NAT_WORKFLOW_CONFIG_FORMAT)
-    if config_format not in {NAT_WORKFLOW_CONFIG_FORMAT, NEMO_AGENTS_SPEC_CONFIG_FORMAT}:
-        raise ValueError(f"Unsupported agent config format: {config_format!r}")
-    return config_format
+    return resolve_agent_config_format(data, config_format)
 
 
 _TAG_NAME_INVALID = re.compile(r"[^a-z0-9._-]")

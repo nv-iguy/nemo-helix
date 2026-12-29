@@ -67,6 +67,7 @@ from nemo_agents_plugin.tasks.execute.workdir import (
 )
 from nemo_agents_plugin.telemetry import intake_export
 from nemo_agents_plugin.telemetry.intake_export import supports_intake_atif_export, wants_intake_atif_export
+from nemo_helix_plugin.client import auth_proxy_server
 from nemo_helix_plugin.client.errors import NotFoundError, PermissionDeniedError
 from nemo_helix_plugin.dependencies import get_entity_client, get_nemo_client
 from nemo_helix_plugin.entity_client import NemoEntityNotFoundError
@@ -2097,6 +2098,7 @@ def test_execute_job_create_route_stores_canonical_step_config() -> None:
         return response
 
     fake_jobs = SimpleNamespace(create_job=_create_job)
+    fake_jobs.with_retry = lambda _policy: fake_jobs
     with (
         patch("nemo_helix_plugin.jobs.api_factory.AsyncJobsClient.from_client", return_value=fake_jobs),
         patch("nemo_agents_plugin.jobs.execute.AsyncFilesClient.from_client", return_value=sdk.files),
@@ -2214,11 +2216,11 @@ def test_job_config_still_rejects_a_malformed_agent_ref() -> None:
 @pytest.mark.asyncio
 async def test_to_spec_resolves_an_inline_agent_without_touching_the_entity_store() -> None:
     entity_client = AsyncMock()
+    config = _agent_config()
+    del config["config_format"]
 
     spec = await ExecuteAgentJob.to_spec(
-        ExecuteAgentJobConfig(
-            agent=AgentInline(config=_agent_config(), config_format="nemo-agents-spec-v1"), input="hello"
-        ),
+        ExecuteAgentJobConfig(agent=AgentInline(config=config), input="hello"),
         workspace="research",
         entity_client=entity_client,
         async_sdk=_sdk_with_files(),
@@ -2230,6 +2232,7 @@ async def test_to_spec_resolves_an_inline_agent_without_touching_the_entity_stor
     assert step_config.agent.name == "calc"
     assert step_config.agent.workspace == "research"
     assert step_config.agent.config_format == "nemo-agents-spec-v1"
+    assert step_config.agent.config["config_format"] == "nemo-agents-spec-v1"
     # Not an entity, so the job belongs to no agent's runs.
     assert step_config.agent_ref is None
     entity_client.get.assert_not_awaited()
@@ -2317,7 +2320,9 @@ def test_agent_inline_matches_the_agent_entity_shape() -> None:
 def test_inline_agent_rejects_a_non_fabric_config_format_at_request_time() -> None:
     """The narrowing lives on the job, not on the shared AgentInline model."""
     with pytest.raises(ValueError, match="only support 'nemo-agents-spec-v1'"):
-        ExecuteAgentJobConfig(agent=AgentInline(config={"workflow": {}}), input="hello")
+        ExecuteAgentJobConfig(
+            agent=AgentInline(config={"workflow": {}}, config_format="nat-workflow-v1"), input="hello"
+        )
 
 
 def test_inline_agent_rejects_an_empty_config() -> None:
@@ -2326,8 +2331,8 @@ def test_inline_agent_rejects_an_empty_config() -> None:
 
 
 def test_agent_entity_may_still_hold_a_nat_workflow_config() -> None:
-    """AgentInline stays permissive so the entity keeps its legacy default."""
-    entity = Agent(name="legacy", workspace="default", config={"workflow": {}})
+    """The execute job's restriction does not apply to stored NAT agents."""
+    entity = Agent(name="legacy", workspace="default", config={"workflow": {}}, config_format="nat-workflow-v1")
 
     assert entity.config_format == "nat-workflow-v1"
 
@@ -2888,7 +2893,7 @@ def test_a_job_with_no_gateway_models_still_exports_through_a_proxy(
     token_file.write_text("subject", encoding="utf-8")
     monkeypatch.setenv("NHX_WORKLOAD_IDENTITY_TOKEN_FILE", str(token_file))
     monkeypatch.setattr(
-        gateway_proxy,
+        auth_proxy_server,
         "resolve_workload_exchange_provider",
         lambda **_kwargs: SimpleNamespace(get_access_token=lambda: "exchanged-token"),
     )
@@ -2992,7 +2997,7 @@ def test_a_telemetry_only_job_runs_untraced_rather_than_failing(
     def explode(**_kwargs: Any) -> Any:
         raise RuntimeError("auth discovery unavailable")
 
-    monkeypatch.setattr(gateway_proxy, "resolve_workload_exchange_provider", explode)
+    monkeypatch.setattr(auth_proxy_server, "resolve_workload_exchange_provider", explode)
 
     with caplog.at_level(logging.WARNING):
         with gateway_proxy.optional_platform_auth_proxy() as origin:
@@ -3024,7 +3029,7 @@ def test_a_telemetry_only_job_completes_when_the_proxy_cannot_start(
     def explode(**_kwargs: Any) -> Any:
         raise RuntimeError("auth discovery unavailable")
 
-    monkeypatch.setattr(gateway_proxy, "resolve_workload_exchange_provider", explode)
+    monkeypatch.setattr(auth_proxy_server, "resolve_workload_exchange_provider", explode)
     agent = _resolved_agent()
     assert not gateway_proxy.routes_inference_through_gateway(AgentConfig.model_validate(agent.config))
     spec = ExecuteAgentStepConfig(

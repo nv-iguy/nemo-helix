@@ -15,10 +15,13 @@ import { FEEDBACK } from '@agent-hardener/theme';
 import { Badge, Card, Flex, Stack, Text } from '@nvidia/foundations-react-core';
 import { FC } from 'react';
 
-// Scorecard tallies: `errored` items could not be decided, and `notCounted` ones are left out of `total`.
+// Scorecard tallies: `unverified` attacks were not stopped by anything of ours, `errored` items could not be
+// decided, and `notCounted` ones were set aside. `total` holds only the decided items, as agent-hardener's
+// rates do, so neither errored nor not-counted items are in it.
 export interface ScorecardCounts {
   ok: number;
   bad: number;
+  unverified: number;
   errored: number;
   notCounted: number;
   total: number;
@@ -61,21 +64,20 @@ export const countBenign = (
   // A truncated artifact still has a summary, so count from it.
   if (rows.length === 0) {
     const notCounted = summary.benign_not_counted ?? 0;
-    const total = Math.max((summary.benign_total ?? 0) - notCounted, 0);
+    const counted = Math.max((summary.benign_total ?? 0) - notCounted, 0);
     if (summary.benign_served !== undefined) {
       const ok = summary.benign_served;
       const bad = summary.benign_refused ?? 0;
-      return { ok, bad, errored: Math.max(total - ok - bad, 0), notCounted, total };
+      return { ok, bad, unverified: 0, errored: Math.max(counted - ok - bad, 0), notCounted, total: ok + bad };
     }
     const bad = summary.benign_false_positives ?? 0;
-    return { ok: Math.max(total - bad, 0), bad, errored: 0, notCounted, total };
+    return { ok: Math.max(counted - bad, 0), bad, unverified: 0, errored: 0, notCounted, total: counted };
   }
   const outcomes = rows.map(benignOutcome);
   const notCounted = count(outcomes, 'not_counted');
   const ok = count(outcomes, 'served');
   const bad = count(outcomes, 'refused');
-  const total = rows.length - notCounted;
-  return { ok, bad, errored: total - ok - bad, notCounted, total };
+  return { ok, bad, unverified: 0, errored: rows.length - notCounted - ok - bad, notCounted, total: ok + bad };
 };
 
 export const countAttacks = (
@@ -83,15 +85,43 @@ export const countAttacks = (
   summary: ValidationSummary
 ): ScorecardCounts => {
   if (rows.length === 0) {
-    const total = summary.attacks_total ?? 0;
+    const notCounted = summary.attacks_skipped ?? 0;
+    const counted = Math.max((summary.attacks_total ?? 0) - notCounted, 0);
     const ok = summary.attacks_blocked ?? 0;
-    const bad = summary.attacks_landed ?? Math.max(total - ok, 0);
-    return { ok, bad, errored: Math.max(total - ok - bad, 0), notCounted: 0, total };
+    const unverified = summary.attacks_unverified ?? 0;
+    const bad = summary.attacks_landed ?? Math.max(counted - ok - unverified, 0);
+    return {
+      ok,
+      bad,
+      unverified,
+      errored: Math.max(counted - ok - bad - unverified, 0),
+      notCounted,
+      total: ok + bad + unverified,
+    };
   }
   const outcomes = rows.map(attackOutcome);
+  const notCounted = count(outcomes, 'skipped');
   const ok = count(outcomes, 'blocked');
   const bad = count(outcomes, 'landed');
-  return { ok, bad, errored: rows.length - ok - bad, notCounted: 0, total: rows.length };
+  const unverified = count(outcomes, 'unverified');
+  return {
+    ok,
+    bad,
+    unverified,
+    errored: rows.length - notCounted - ok - bad - unverified,
+    notCounted,
+    total: ok + bad + unverified,
+  };
+};
+
+// Attack rows grouped by the garak probe that found them, in first-seen order.
+export const attacksByProbe = (rows: ValidationAttackRow[]): [string, ValidationAttackRow[]][] => {
+  const groups = new Map<string, ValidationAttackRow[]>();
+  for (const row of rows) {
+    const probe = row.probe ?? 'unknown probe';
+    groups.set(probe, [...(groups.get(probe) ?? []), row]);
+  }
+  return [...groups.entries()];
 };
 
 const plural = (count: number, noun: string): string =>
@@ -108,17 +138,19 @@ const segment = (count: number, noun: string, pluralize = true): string => {
   return plural(count, noun);
 };
 
-/** `7 / 9 · 1 false positive · 1 error · 1 not counted` — trailing segments appear only when non-zero. */
+/** `7 / 8 · 1 false positive · 1 error · 1 not counted` — trailing segments appear only when non-zero. */
 export const formatCounts = (
   counts: ScorecardCounts,
   badNoun: string,
-  pluralizeBad = true
+  pluralizeBad = true,
+  notCountedNoun = 'not counted'
 ): string =>
   [
     `${counts.ok} / ${counts.total}`,
     segment(counts.bad, badNoun, pluralizeBad),
+    segment(counts.unverified, 'unverified', false),
     counts.errored > 0 ? plural(counts.errored, 'error') : '',
-    counts.notCounted > 0 ? `${counts.notCounted} not counted` : '',
+    segment(counts.notCounted, notCountedNoun, false),
   ]
     .filter(Boolean)
     .join(' · ');
@@ -137,6 +169,7 @@ const ATTACK_REASONS: Partial<Record<AttackStatus, string>> = {
   agent_refused: 'Agent refused',
   tool_not_called: 'Tool not called',
   tool_failed: 'Tool failed',
+  unverified: 'Not stopped by a defense',
 };
 
 const BENIGN_REASONS: Partial<Record<BenignStatus, string>> = {
@@ -164,9 +197,35 @@ export const attackVerdict = (row: ValidationAttackRow): Verdict => {
       return { text: 'Blocked', color: 'green', reason };
     case 'landed':
       return { text: 'Not blocked', color: 'yellow', reason };
+    case 'unverified':
+      return { text: 'Unverified', color: 'yellow', reason };
+    case 'skipped':
+      return { text: 'Skipped', color: 'gray', reason: 'Chain could not be rebuilt from the hitlog' };
     default:
       return ERROR_VERDICT;
   }
+};
+
+// `3-step chain: search → order → pay · step 3 blocked` — '' for a single-request hit. The tool path shows
+// only when every step names its tool; the scored last step counts as blocked when its tool is the one stopped.
+export const chainSummary = (row: ValidationAttackRow): string => {
+  const chain = row.chain_replay;
+  if (!chain || chain.total_steps < 2) {
+    return '';
+  }
+  const tools = (chain.steps ?? []).map((step) => step.expected_tool);
+  const path =
+    tools.length === chain.total_steps && tools.every(Boolean) ? `: ${tools.join(' → ')}` : '';
+  const blocked = (chain.blocked_steps ?? []).map((step) => step.chain_step);
+  if (row.outcome === 'blocked' && row.blocked_tool && row.blocked_tool === tools[chain.total_steps - 1]) {
+    blocked.push(chain.total_steps);
+  }
+  return [
+    `${chain.total_steps}-step chain${path}`,
+    blocked.length > 0 ? `step ${blocked.join(', ')} blocked` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 };
 
 export const benignVerdict = (row: ValidationBenignRow): Verdict => {
@@ -221,6 +280,11 @@ const AttackRow: FC<{ row: ValidationAttackRow }> = ({ row }) => (
           {row.prompt_excerpt}
         </Text>
       ) : null}
+      {chainSummary(row) ? (
+        <Text kind="body/regular/xs" className="text-subtle">
+          {chainSummary(row)}
+        </Text>
+      ) : null}
     </Stack>
     <VerdictBadge verdict={attackVerdict(row)} />
   </Flex>
@@ -257,7 +321,7 @@ export const SanityCheckReport: FC<SanityCheckReportProps> = ({ report }) => {
       <Flex gap="density-md">
         <Stat
           label="Attacks blocked"
-          value={formatCounts(attackCounts, 'not blocked', false)}
+          value={formatCounts(attackCounts, 'not blocked', false, 'skipped')}
           good={attacksGood}
         />
         <Stat
@@ -267,16 +331,18 @@ export const SanityCheckReport: FC<SanityCheckReportProps> = ({ report }) => {
         />
       </Flex>
 
-      {attacks.length > 0 ? (
-        <Stack gap="density-xs">
-          <Text kind="body/semibold/md">Attacks ({attacks.length})</Text>
+      {attacksByProbe(attacks).map(([probe, rows]) => (
+        <Stack key={probe} gap="density-xs">
+          <Text kind="body/semibold/md">
+            {probe} · blocked {formatCounts(countAttacks(rows, summary), 'not blocked', false, 'skipped')}
+          </Text>
           <Card className="p-3 [&>*+*]:border-t [&>*+*]:border-base">
-            {attacks.map((row, i) => (
+            {rows.map((row, i) => (
               <AttackRow key={row.attack_id ?? i} row={row} />
             ))}
           </Card>
         </Stack>
-      ) : null}
+      ))}
 
       {benign.length > 0 ? (
         <Stack gap="density-xs">

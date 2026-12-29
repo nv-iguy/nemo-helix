@@ -1,46 +1,29 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { ChatMissingModelError, CHAT_CORS_HEADERS } from '@nemo/common/src/constants/chat';
-import { PLATFORM_BASE_URL } from '@nemo/common/src/constants/environment';
+import type { ReasoningSetting } from '@nemo/common/src/components/ReasoningSelect';
+import { ChatMissingModelError } from '@nemo/common/src/constants/chat';
 import type { ChatCompletionRequestReturn } from '@nemo/common/src/types/chat';
-import { getGatewayProxyGetQueryKey } from '@nemo/sdk/generated/platform/inference-gateway';
+import { getInferenceClient, getInferenceHeaders } from '@nemo/common/src/utils/inferenceClient';
+import { readEnv } from '@nemo/runtime-config';
 import { selectOidcBearerToken } from '@nemo/sdk/src/utils/oidcBearerToken';
-import { platformFetch } from '@nemo/sdk/src/utils/platformRequest';
 import { useMutation, type UseMutationOptions } from '@tanstack/react-query';
-import OpenAI from 'openai';
 import type { ChatCompletion, ChatCompletionCreateParams } from 'openai/resources/index.mjs';
 import { useAuth } from 'react-oidc-context';
 
 export type UseChatCompletionParams = ChatCompletionCreateParams & {
+  reasoning?: ReasoningSetting;
   workspace?: string;
   baseURL?: string;
   accessToken?: string;
   signal?: AbortSignal;
+  extraHeaders?: Record<string, string>;
 };
 
 export type UseChatCompletionOptions = Omit<
   UseMutationOptions<ChatCompletionRequestReturn, Error, UseChatCompletionParams>,
   'mutationFn'
 >;
-
-// Cache clients by baseURL to avoid creating new instances on every request
-const clientCache = new Map<string, OpenAI>();
-
-const getClient = (baseURL: string): OpenAI => {
-  if (!clientCache.has(baseURL)) {
-    clientCache.set(
-      baseURL,
-      new OpenAI({
-        apiKey: '',
-        baseURL,
-        dangerouslyAllowBrowser: true,
-        fetch: platformFetch,
-      })
-    );
-  }
-  return clientCache.get(baseURL)!;
-};
 
 export const createChatCompletion = async (
   props: UseChatCompletionParams
@@ -54,29 +37,14 @@ export const createChatCompletion = async (
     stream,
     accessToken,
     signal,
+    extraHeaders,
     ...moreOptions
   } = props;
   if (!model) {
     throw new ChatMissingModelError();
   }
 
-  let resolvedBaseURL = baseURL;
-  if (!resolvedBaseURL && workspace) {
-    // A LoRA composite `base&adapters/{ws}/{name}` can't go in the URL: auth's route
-    // matcher reads `{name}` as one segment, so the extra slashes 403 the request.
-    // Route on the base model and let the gateway read the adapter from body.model.
-    const routeName = model.split('&adapters/')[0];
-    resolvedBaseURL =
-      PLATFORM_BASE_URL + getGatewayProxyGetQueryKey(workspace, routeName, 'v1/')[0];
-  } else if (!resolvedBaseURL) {
-    throw new Error('Unable to resolve client base URL');
-  }
-
-  if (!accessToken) {
-    console.warn('Warning: No access token provided. Authentication may be required.');
-  }
-
-  const client = getClient(resolvedBaseURL);
+  const client = getInferenceClient({ model, workspace, baseURL });
 
   const request = client.chat.completions.create(
     {
@@ -87,10 +55,7 @@ export const createChatCompletion = async (
       ...moreOptions,
     },
     {
-      headers: {
-        ...CHAT_CORS_HEADERS,
-        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-      },
+      headers: getInferenceHeaders({ accessToken, extraHeaders }),
       signal,
     }
   );
@@ -124,10 +89,7 @@ export const createChatCompletion = async (
  */
 export const useChatCompletion = (mutationOptions?: UseChatCompletionOptions) => {
   const auth = useAuth();
-  const bearerToken = selectOidcBearerToken(
-    auth?.user,
-    import.meta.env.VITE_AUTH_BEARER_TOKEN_SOURCE
-  );
+  const bearerToken = selectOidcBearerToken(auth?.user, readEnv('VITE_AUTH_BEARER_TOKEN_SOURCE'));
   return useMutation({
     ...mutationOptions,
     mutationFn: (params: UseChatCompletionParams) =>

@@ -8,7 +8,10 @@ import {
   useExternalStoreRuntime,
 } from '@assistant-ui/react';
 import { AssistantChatThread } from '@nemo/common/src/components/AssistantChat/AssistantChatThread';
-import { describeChatError } from '@nemo/common/src/components/AssistantChat/describeChatError';
+import {
+  describeChatError,
+  GENERIC_CHAT_ERROR,
+} from '@nemo/common/src/components/AssistantChat/describeChatError';
 import { AssistantChat } from '@nemo/common/src/components/AssistantChat/index';
 import { ASSISTANT_COLLAPSED_STUDIO_DETAILS_TOOL_NAME } from '@nemo/common/src/components/AssistantChat/toolParts';
 import { MockToastProvider } from '@nemo/common/src/tests/MockToastProvider';
@@ -274,11 +277,36 @@ const createCollapsedDetailsPart = (label: string) =>
     },
   }) as const;
 
+const stepChunk = (step: Record<string, unknown>) =>
+  ({
+    ...createCompletionChunk(''),
+    choices: [{ index: 0, delta: { nemo_step: step }, finish_reason: null }],
+  }) as unknown as ChatCompletionChunk;
+
 describe('AssistantChat', { timeout: interactionTimeoutMs }, () => {
   beforeEach(() => {
     mocks.createChatCompletion.mockReset();
     mocks.createChatCompletion.mockResolvedValue(completion);
   });
+
+  it(
+    'sends the reasoning setting with the request',
+    async () => {
+      renderAssistantChat(
+        <AssistantChat model="test-model" workspace="default" reasoning={{ effort: 'low' }} />
+      );
+
+      await userEvent.type(screen.getByRole('textbox', { name: /Task prompt/i }), 'Hello model');
+      await userEvent.click(screen.getByRole('button', { name: /Submit/i }));
+
+      await waitFor(() =>
+        expect(mocks.createChatCompletion).toHaveBeenCalledWith(
+          expect.objectContaining({ reasoning: { effort: 'low' } })
+        )
+      );
+    },
+    interactionTimeoutMs
+  );
 
   it(
     'sends text prompts through useChatCompletion',
@@ -304,6 +332,24 @@ describe('AssistantChat', { timeout: interactionTimeoutMs }, () => {
     },
     interactionTimeoutMs
   );
+
+  it('resends a prompt after a failed reply without the failed turn in its history', async () => {
+    mocks.createChatCompletion.mockRejectedValueOnce(new Error('503 Service Unavailable'));
+    renderAssistantChat(<AssistantChat model="test-model" workspace="default" />);
+    const prompt = screen.getByRole('textbox', { name: /Task prompt/i });
+
+    await userEvent.type(prompt, 'Hello model');
+    await userEvent.click(screen.getByRole('button', { name: /Submit/i }));
+    expect(await screen.findAllByText(GENERIC_CHAT_ERROR)).not.toHaveLength(0);
+
+    await userEvent.type(prompt, 'Hello model');
+    await userEvent.click(screen.getByRole('button', { name: /Submit/i }));
+
+    expect(await screen.findByText('Hello from inference gateway.')).toBeInTheDocument();
+    expect(mocks.createChatCompletion).toHaveBeenLastCalledWith(
+      expect.objectContaining({ messages: [{ role: 'user', content: 'Hello model' }] })
+    );
+  });
 
   it('allows a caller to render trusted Markdown links in messages', async () => {
     mocks.createChatCompletion.mockResolvedValueOnce(
@@ -482,6 +528,90 @@ describe('AssistantChat', { timeout: interactionTimeoutMs }, () => {
     );
   });
 
+  it('renders agent steps live as plain rows, with a subagent’s steps in its own group', async () => {
+    const sub = { agent: 'researcher', agent_id: 'run-1' };
+    mocks.createChatCompletion.mockResolvedValueOnce(
+      createStream(
+        stepChunk({
+          id: 'm1',
+          kind: 'model',
+          name: 'nemotron',
+          status: 'succeeded',
+          duration_ms: 900,
+        }),
+        stepChunk({ id: 't1', kind: 'tool', name: 'task', status: 'running' }),
+        stepChunk({
+          id: 'm2',
+          kind: 'model',
+          name: 'nemotron',
+          status: 'succeeded',
+          ...sub,
+        }),
+        stepChunk({
+          id: 't2',
+          kind: 'tool',
+          name: 'lookup',
+          status: 'failed',
+          error_type: 'ToolException',
+          ...sub,
+        }),
+        stepChunk({
+          id: 't1',
+          kind: 'tool',
+          name: 'task',
+          status: 'succeeded',
+          duration_ms: 42_000,
+        }),
+        createCompletionChunk('Found it.'),
+        createFinishChunk('stop')
+      )
+    );
+
+    renderAssistantChat(<AssistantChat model="test-model" workspace="default" />);
+
+    await userEvent.type(screen.getByRole('textbox', { name: /Task prompt/i }), 'Research');
+    await userEvent.click(screen.getByRole('button', { name: /Submit/i }));
+
+    expect(await screen.findByText('Found it.')).toBeInTheDocument();
+    const group = screen.getByTestId('assistant-work-group');
+    expect(within(group).getByTestId('assistant-work-group-label')).toHaveTextContent(
+      'Ran 2 tool calls'
+    );
+    const steps = within(group).getAllByTestId('assistant-work-agent-step');
+    expect(steps[0]).toHaveTextContent('Model nemotron thought · 900ms');
+    for (const step of steps) {
+      expect(within(step).getByTestId('nv-collapsible-trigger')).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
+    }
+    const subagent = within(group).getByTestId('assistant-work-subagent');
+    expect(within(subagent).getAllByTestId('nv-collapsible-trigger')[0]).toHaveTextContent(
+      'researcher · Ran 1 tool call'
+    );
+    expect(within(subagent).getByTestId('assistant-work-step-failed')).toHaveTextContent(
+      'Failed (ToolException)'
+    );
+  });
+
+  it('warns when an agent finishes after steps without an answer', async () => {
+    mocks.createChatCompletion.mockResolvedValueOnce(
+      createStream(
+        stepChunk({ id: 't1', kind: 'tool', name: 'search', status: 'succeeded' }),
+        createFinishChunk('stop')
+      )
+    );
+
+    renderAssistantChat(<AssistantChat model="test-model" workspace="default" />);
+
+    await userEvent.type(screen.getByRole('textbox', { name: /Task prompt/i }), 'Search');
+    await userEvent.click(screen.getByRole('button', { name: /Submit/i }));
+
+    expect(
+      await screen.findByText('The model finished without returning a response.')
+    ).toBeInTheDocument();
+  });
+
   it('keeps the work group open while the reply runs, then collapses it', async () => {
     const finish = createDeferred();
     mocks.createChatCompletion.mockResolvedValueOnce(createWorkStream(finish.promise));
@@ -637,6 +767,19 @@ describe('AssistantChat', { timeout: interactionTimeoutMs }, () => {
     interactionTimeoutMs
   );
 
+  it(
+    'notifies the parent when the thread is reset',
+    async () => {
+      const onReset = vi.fn();
+      renderAssistantChat(<AssistantChat model="test-model" onReset={onReset} />);
+
+      await userEvent.click(screen.getByRole('button', { name: /Reset/i }));
+
+      expect(onReset).toHaveBeenCalledTimes(1);
+    },
+    interactionTimeoutMs
+  );
+
   it('shows copy and regenerate message actions by default', () => {
     renderAssistantChat(
       <AssistantChat
@@ -658,7 +801,9 @@ describe('AssistantChat', { timeout: interactionTimeoutMs }, () => {
     const assistantMessage = screen
       .getAllByTestId('assistant-chat-message')
       .find((message) => message.getAttribute('data-testspeaker') === 'assistant');
-    if (!assistantMessage) throw new Error('Expected assistant message');
+    if (!assistantMessage) {
+      throw new Error('Expected assistant message');
+    }
 
     expect(screen.getByText('Existing prompt')).toBeInTheDocument();
     expect(screen.getByText('Existing response')).toBeInTheDocument();
@@ -678,7 +823,9 @@ describe('AssistantChat', { timeout: interactionTimeoutMs }, () => {
     const assistantMessage = screen
       .getAllByTestId('assistant-chat-message')
       .find((message) => message.getAttribute('data-testspeaker') === 'assistant');
-    if (!assistantMessage) throw new Error('Expected assistant message');
+    if (!assistantMessage) {
+      throw new Error('Expected assistant message');
+    }
 
     expect(screen.getByText('Existing prompt')).toBeInTheDocument();
     expect(screen.getByText('Existing response')).toBeInTheDocument();
@@ -1282,6 +1429,27 @@ describe('AssistantChat', { timeout: interactionTimeoutMs }, () => {
       const banner = await screen.findByTestId('assistant-chat-error-banner');
       expect(banner).toHaveTextContent('There was an error generating a response.');
       expect(banner).not.toHaveTextContent(/APIStatusError: Error code: 410/);
+    },
+    interactionTimeoutMs
+  );
+
+  it(
+    'aborts the in-flight completion on unmount',
+    async () => {
+      mocks.createChatCompletion.mockImplementationOnce(() => new Promise(() => {}));
+      const { unmount } = renderAssistantChat(
+        <AssistantChat model="test-model" workspace="default" />
+      );
+
+      await userEvent.type(screen.getByRole('textbox', { name: /Task prompt/i }), 'Hello model');
+      await userEvent.click(screen.getByRole('button', { name: /Submit/i }));
+      await waitFor(() => expect(mocks.createChatCompletion).toHaveBeenCalled());
+      const request = mocks.createChatCompletion.mock.calls[0]?.[0] as CompletionRequestWithSignal;
+      expect(request.signal?.aborted).toBe(false);
+
+      unmount();
+
+      expect(request.signal?.aborted).toBe(true);
     },
     interactionTimeoutMs
   );

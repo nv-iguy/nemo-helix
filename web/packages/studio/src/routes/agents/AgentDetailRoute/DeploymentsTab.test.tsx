@@ -56,10 +56,34 @@ const renderTab = (
       canDeploy
       specSource={specSource}
       workspace="default"
-      canPackage
       pendingBuild={pendingBuild}
     />
   );
+
+describe('DeploymentsTab build error', () => {
+  it('shows why the build could not start and can be dismissed', async () => {
+    const onDismissBuildError = vi.fn();
+    renderRoute(
+      <DeploymentsTab
+        deployments={[]}
+        isDeploymentsLoading={false}
+        isDeploying={false}
+        onDeploy={vi.fn()}
+        onChat={vi.fn()}
+        onDelete={vi.fn()}
+        onViewLogs={vi.fn()}
+        canDeploy
+        workspace="default"
+        buildError="Could not start the image build: no index serves it"
+        onDismissBuildError={onDismissBuildError}
+      />
+    );
+
+    expect(screen.getByText(/no index serves it/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss banner' }));
+    expect(onDismissBuildError).toHaveBeenCalled();
+  });
+});
 
 describe('DeploymentsTab pending image build', () => {
   it('shows the build in place of the empty state', () => {
@@ -171,13 +195,6 @@ describe('DeploymentsTab', () => {
     renderTab([deployment()]);
 
     expect(screen.getByText('Subprocess')).toBeInTheDocument();
-  });
-
-  it('offers packaging from the deployments header', () => {
-    server.use(http.get(DEPLOYMENT_URL, () => HttpResponse.json(failedDeployment)));
-    renderTab([failedDeployment]);
-
-    expect(screen.getByRole('button', { name: /Build image|Manage image/ })).toBeInTheDocument();
   });
 
   it('names the image a deployment is running, since an agent has many over time', () => {

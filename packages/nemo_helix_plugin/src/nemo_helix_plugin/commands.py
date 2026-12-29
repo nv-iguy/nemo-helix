@@ -466,6 +466,9 @@ def _add_submit_command(
             typer.echo(typer_ctx.get_help())
             raise typer.Exit(code=1)
 
+        if job_cls.deprecation_message:
+            typer.echo(f"Warning: {job_cls.deprecation_message}", err=True)
+
         renderer_resolved: type[CLIRenderer] | None = None
         if not _output_format_is_json(typer_ctx):
             if renderer_cls is not None:
@@ -543,7 +546,7 @@ def _add_submit_command(
         else "Submit to a cluster."
     )
     epilog = build_epilog(schema=schema, leaves=leaves, kind="Job", unavailable=unavailable)
-    setattr(_submit, "__signature__", _build_job_submit_signature(leaves))
+    setattr(_submit, "__signature__", _build_job_submit_signature(leaves, job_cls.profile_help))
     if as_callback:
         group.callback(invoke_without_command=True, help=help_text, epilog=epilog)(_submit)
     else:
@@ -566,7 +569,7 @@ def _resolve_submit_metadata(typer_ctx: typer.Context) -> dict[str, object] | No
     return {"custom_fields": merge_job_telemetry_custom_fields(None, telemetry_custom_fields)}
 
 
-def _build_job_submit_signature(leaves: list[SpecLeafField]) -> inspect.Signature:
+def _build_job_submit_signature(leaves: list[SpecLeafField], profile_help: str | None = None) -> inspect.Signature:
     """Compose the synthetic signature for the job ``submit`` verb."""
     static_params = [
         inspect.Parameter(
@@ -620,7 +623,8 @@ def _build_job_submit_signature(leaves: list[SpecLeafField]) -> inspect.Signatur
             typer.Option(
                 None,
                 "--profile",
-                help=(
+                help=profile_help
+                or (
                     "Execution profile (operator-configured). Required unless the active "
                     "cluster has a 'default' profile."
                 ),

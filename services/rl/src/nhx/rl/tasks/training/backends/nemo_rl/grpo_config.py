@@ -12,7 +12,6 @@ from typing import Any
 
 import yaml
 from nemo_helix_plugin.jobs.constants import NEMO_JOB_UID_ENVVAR
-from nhx.customization_common.image_size import image_size_bounds
 from nhx.customization_common.schemas.checkpoint import (
     CheckpointTraits,
     traits_from_step_model,
@@ -262,11 +261,18 @@ def _read_manifest_config_paths(environment_path: str | None) -> list[str]:
     return list(manifest["config_paths"]) if manifest.get("config_paths") else []
 
 
+def _vllm_image_limit(validator: DatasetValidator, customizer_config: TrainingStepConfig) -> int:
+    """Inline images plus one tool-returned image per turn after the first, or a row's ``tool_images`` if larger."""
+    grpo_hp = customizer_config.training.grpo or GRPOConfig()
+    tool_turns = max(grpo_hp.max_rollout_turns - 1, 0)
+    return max(validator.max_images_per_prompt, validator.max_inline_images_per_prompt + tool_turns)
+
+
 def _resolve_gym_paths(
     customizer_config: TrainingStepConfig,
     workspace_dir: Path,
 ) -> tuple[Path, Path, int, int, int]:
-    """Return train/val paths, sample counts, and the widest prompt's image-part count.
+    """Return train/val paths, sample counts, and the vLLM per-prompt image limit.
 
     The returned paths feed ``cfg["data"]``, which NeMo-RL opens in the *training
     master* (``setup_response_data`` -> ``NemoGymDataset``). They must therefore stay
@@ -294,7 +300,7 @@ def _resolve_gym_paths(
             pvc_val,
             _count_jsonl_rows(pvc_train),
             _count_jsonl_rows(pvc_val),
-            validator.max_images_per_prompt,
+            _vllm_image_limit(validator, customizer_config),
         )
 
     prepared = prepare_dataset(
@@ -310,7 +316,7 @@ def _resolve_gym_paths(
         prepared.validation_file,
         prepared.train_samples,
         prepared.validation_samples,
-        validator.max_images_per_prompt,
+        _vllm_image_limit(validator, customizer_config),
     )
 
 
@@ -701,27 +707,8 @@ def compile_grpo_config(
             "limit_mm_per_prompt": {"image": max(max_images, 1)},
             "mm_processor_cache_gb": 0,
         }
-    image_size = image_size_bounds(
-        customizer_config.model.max_pixels,
-        customizer_config.model.image_longest_edge,
-        customizer_config.model.image_shortest_edge,
-    )
-    if image_size is not None:
-        # vLLM reads these names and writes them onto the image processor size.
-        vllm_kwargs["mm_processor_kwargs"] = {
-            "max_pixels": image_size["longest_edge"],
-            "min_pixels": image_size["shortest_edge"],
-        }
     if grpo_hp.vllm_kwargs:
-        # A nested mm_processor_kwargs must not replace the pixel bounds set above.
-        # The platform bounds win; other caller keys in that dict are kept.
-        caller_kwargs = dict(grpo_hp.vllm_kwargs)
-        caller_mm = caller_kwargs.pop("mm_processor_kwargs", None)
-        vllm_kwargs.update(caller_kwargs)
-        if caller_mm is not None:
-            if not isinstance(caller_mm, dict):
-                raise ValueError("vllm_kwargs.mm_processor_kwargs must be a dict")
-            vllm_kwargs["mm_processor_kwargs"] = {**caller_mm, **vllm_kwargs.get("mm_processor_kwargs", {})}
+        vllm_kwargs.update(grpo_hp.vllm_kwargs)
     if vllm_kwargs:
         cfg["policy"]["generation"]["vllm_kwargs"] = vllm_kwargs
     # Gym sends rollouts to the worker's own chat-completions server, which vllm_kwargs does not
@@ -749,16 +736,16 @@ def compile_grpo_config(
     # aliased so a caller's dict is not mutated, and router_aux_loss_coef is layered on top
     # -- the job schema already rejects the case where both would write the same key.
     hf_config_overrides: dict[str, Any] = deepcopy(grpo_hp.hf_config_overrides or {})
-    if traits.declares_nextn_predict_layers and "num_nextn_predict_layers" not in hf_config_overrides:
+    if traits.has_mtp_layers and "num_nextn_predict_layers" not in hf_config_overrides:
         hf_config_overrides["num_nextn_predict_layers"] = 0
     if grpo_hp.router_aux_loss_coef is not None:
         hf_config_overrides["router_aux_loss_coef"] = float(grpo_hp.router_aux_loss_coef)
     if hf_config_overrides:
         cfg["policy"]["hf_config_overrides"] = hf_config_overrides
 
-    if image_size is not None:
+    if customizer_config.model.processor_kwargs:
         # The policy processor and the Gym actor both load through AutoProcessor with these kwargs.
-        cfg["policy"]["tokenizer"]["tokenizer_kwargs"] = {"size": image_size}
+        cfg["policy"]["tokenizer"]["tokenizer_kwargs"] = dict(customizer_config.model.processor_kwargs)
 
     cfg["data"] = {
         "max_input_seq_length": customizer_config.model.max_seq_length,

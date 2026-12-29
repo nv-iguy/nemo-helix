@@ -14,6 +14,7 @@ import io
 import json
 import logging
 from email.message import Message
+from types import SimpleNamespace
 from typing import Any
 from urllib.error import HTTPError
 
@@ -46,6 +47,27 @@ def _raising(error: Exception):
 @pytest.fixture
 def provider() -> OpenSandboxGymHostProvider:
     return OpenSandboxGymHostProvider(connection={"domain": "x", "api_key": "k"})
+
+
+@pytest.mark.parametrize(
+    "endpoint, expected",
+    [
+        ("[2001:db8::1]:8080/proxy/1", "http://[2001:db8::1]:8080/proxy/1"),
+        ("http://[2001:db8::1]:8080/proxy/1", "http://[2001:db8::1]:8080/proxy/1"),
+    ],
+)
+def test_opensandbox_routes_preserve_ipv6_authority(endpoint: str, expected: str) -> None:
+    provider = OpenSandboxGymHostProvider(connection={"domain": "[2001:db8::1]:8080", "protocol": "http"})
+
+    class Sandbox:
+        async def get_endpoint(self, port: int):
+            assert port == 8000
+            return SimpleNamespace(endpoint=endpoint, headers={"X-Route": "gym"})
+
+    routes = asyncio.run(provider._resolve_routes(Sandbox(), 8000))
+    assert routes.health_url == f"{expected}/health"
+    assert routes.rollout_url == f"{expected}/rollouts/run"
+    assert routes.headers == {"X-Route": "gym"}
 
 
 def test_readiness_timeout_names_the_url_it_polled(
@@ -309,3 +331,17 @@ def test_a_host_image_without_bundle_support_fails_fast(
 
     assert polls == 1
     assert "bin/codex" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("actual", [None, "b" * 40, "a" * 40])
+def test_configured_gym_revision_is_checked_at_readiness(monkeypatch, actual):
+    provider = OpenSandboxGymHostProvider(connection={"domain": "x", "api_key": "k"}, required_gym_revision="a" * 40)
+    health = {"status": "ready"}
+    if actual:
+        health["gym_revision"] = actual
+    monkeypatch.setattr(provider, "_get_json", lambda handle: health)
+    if actual == "a" * 40:
+        asyncio.run(provider.wait_ready(_handle(), timeout_s=30))
+    else:
+        with pytest.raises(GymHostBootstrapFailed, match="Gym revision"):
+            asyncio.run(provider.wait_ready(_handle(), timeout_s=30))

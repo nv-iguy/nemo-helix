@@ -7,10 +7,15 @@ from typing import Annotated, Any, Dict, Literal, Optional, Self, Union
 
 from nemo_helix_plugin.deployment import DeploymentParams
 from nemo_helix_plugin.integrations import IntegrationsSpec
-from nhx.automodel.entities.validators import validate_fileset_uri
+from nhx.automodel.entities.validators import (
+    require_bf16_for_param_remainders,
+    require_fused_adam,
+    validate_fileset_uri,
+)
 from nhx.automodel.entities.values import (
     CheckpointSelection,
     FinetuningType,
+    FusedAdamOptions,
     OutputNameType,
     Precision,
     TrainingType,
@@ -19,7 +24,6 @@ from nhx.common.entities.constants import (
     MAX_LENGTH_255,
     REGEX_WORD_CHARACTER_DOT_DASH,
 )
-from nhx.customization_common.image_size import check_image_size_edges, check_max_pixels_or_image_size
 from nhx.customization_common.training.reporting import ProgressReportingConfig
 from pydantic import (
     AfterValidator,
@@ -38,6 +42,25 @@ class ValidationError(ValueError):
     """Raised when job input validation fails."""
 
     pass
+
+
+def _check_deepep_layout(dispatcher: str | None, expert_parallel_size: int, num_gpus_per_node: int) -> None:
+    """Reject a DeepEP expert group that spans partial nodes.
+
+    DeepEP treats every 8 consecutive ranks as one NVLink domain, so an expert group larger
+    than one node works only on full 8-GPU nodes, in multiples of 8.
+    """
+    if dispatcher != "deepep" or expert_parallel_size <= num_gpus_per_node:
+        return
+    if num_gpus_per_node == 8 and expert_parallel_size % 8 == 0:
+        return
+    raise ValidationError(
+        f"dispatcher 'deepep' cannot split an expert group across nodes with {num_gpus_per_node} GPUs per node "
+        f"(expert_parallel_size={expert_parallel_size}). DeepEP treats every 8 consecutive ranks as one NVLink "
+        "domain, so across nodes it needs num_gpus_per_node=8 and expert_parallel_size a multiple of 8. Keep "
+        "expert_parallel_size within one node, use full 8-GPU nodes, or use dispatcher 'hybridep', which detects "
+        "the NVLink domain size."
+    )
 
 
 # ============================================================
@@ -288,8 +311,11 @@ class BackendParams(BaseModel):
     experts: Optional[Literal["torch", "te", "gmm", "torch_mm", "torch_mm_mxfp8"]] = Field(
         default=None, description="MoE expert compute kernel."
     )
-    dispatcher: Optional[Literal["torch", "deepep", "hybridep", "uccl_ep"]] = Field(
-        default=None, description="MoE token routing between expert-parallel ranks."
+    dispatcher: Optional[Literal["torch", "deepep", "hybridep"]] = Field(
+        default=None,
+        description="MoE token routing between expert-parallel ranks. 'deepep' and 'hybridep' need "
+        "Hopper or Blackwell GPUs. With expert_parallel_size larger than num_gpus_per_node, 'deepep' needs "
+        "8 GPUs per node; use 'hybridep' for partial nodes.",
     )
     fake_balanced_gate: Optional[bool] = Field(default=None, description="Route tokens evenly; benchmarking aid.")
     enable_hf_state_dict_adapter: Optional[bool] = Field(
@@ -359,29 +385,6 @@ class MTPParams(BaseModel):
     )
 
 
-class ImageSize(BaseModel):
-    """Pixel-area bounds passed to the vision processor as ``size``.
-
-    Both edges are required. ``longest_edge`` is the maximum pixel count and matches ``max_pixels``.
-    """
-
-    longest_edge: Optional[int] = Field(
-        default=None,
-        gt=0,
-        description="Maximum pixels (an area, not a side length) in a resized image. Larger images are scaled down, which loses fine detail. The same ceiling as max_pixels.",
-    )
-    shortest_edge: Optional[int] = Field(
-        default=None,
-        gt=0,
-        description="Minimum pixels (an area, not a side length) in a resized image. Smaller images are scaled up, which adds no detail.",
-    )
-
-    @model_validator(mode="after")
-    def _has_both_edges(self) -> Self:
-        check_image_size_edges(self.longest_edge, self.shortest_edge)
-        return self
-
-
 class _TrainingBase(BaseModel):
     """Common training configuration shared by all methods.
 
@@ -440,6 +443,13 @@ class _TrainingBase(BaseModel):
         description=(
             "Optimizer algorithm. 'auto' selects Transformer Engine FusedAdam for retrieval recipes "
             "and torch Adam for SFT."
+        ),
+    )
+    fused_adam: Optional[FusedAdamOptions] = Field(
+        default=None,
+        description=(
+            "FusedAdam options, such as fp32 master weights for bf16 full-weight training. "
+            "Requires optimizer 'FusedAdam'."
         ),
     )
     lr_decay_style: Literal["cosine", "linear", "constant"] = Field(
@@ -558,26 +568,20 @@ class _TrainingBase(BaseModel):
         gt=0,
         description=(
             "Maximum token sequence length for training. Higher means more memory and longer training. "
-            "With a pixel ceiling, this must be larger than the tokens one image can use. The model spec's "
-            "vision patch size decides how many pixels that is; a shorter cap is rejected."
+            "For a vision-language model, each image's tokens count toward it, so it must exceed the "
+            "tokens one image uses plus the text in the row."
         ),
     )
-    max_pixels: Optional[int] = Field(
-        default=None,
-        gt=0,
-        description=(
-            "Shorthand for image_size.longest_edge. The compiler writes it as the processor size and does not "
-            "pass this name to transformers. Larger images are downscaled before the vision tower. The model "
-            "spec's vision patch size turns that ceiling into a token count, which max_seq_length must exceed. "
-            "Unset keeps the checkpoint ceiling. Rejected for text checkpoints."
-        ),
-    )
-    image_size: Optional[ImageSize] = Field(
+    processor_arguments: Optional[dict[str, Any]] = Field(
         default=None,
         description=(
-            "Pixel-area bounds for a vision-language processor, as size.longest_edge and size.shortest_edge. "
-            "Both edges are required, and shortest_edge must be less than longest_edge. Set this or max_pixels, "
-            "not both. Rejected for text checkpoints."
+            "Keyword arguments passed as-is to AutoProcessor.from_pretrained for a vision-language model. "
+            "They set how the processor resizes images, and each processor reads different keys: "
+            "min_num_patches and max_num_patches for Nemotron Omni, size for Qwen3-VL. "
+            "A key the model's processor config does not set is rejected rather than ignored, except "
+            "use_fast, which AutoProcessor itself reads. When the model records no processor config keys, "
+            "nothing is checked and a key the processor does not read is ignored. "
+            "Rejected for text checkpoints."
         ),
     )
     precision: Optional[Precision] = Field(
@@ -628,6 +632,8 @@ class _TrainingBase(BaseModel):
             return self.model_copy(update={"recipe": recipe})
         if TrainingType(getattr(self, "type", TrainingType.SFT)).is_distillation:
             raise ValueError("Knowledge distillation only supports the sft recipe.")
+        if self.unfreeze_modules and self.finetuning_type != FinetuningType.ALL_WEIGHTS:
+            raise ValueError(f"unfreeze_modules with LoRA is not supported for the {recipe} recipe.")
         updates: dict[str, object] = {"recipe": recipe}
         if "batch_size" not in self.model_fields_set:
             updates["batch_size"] = batch
@@ -640,12 +646,17 @@ class _TrainingBase(BaseModel):
         return self.model_copy(update=updates)
 
     @model_validator(mode="after")
+    def _fused_adam_options_need_fused_adam(self) -> Self:
+        require_fused_adam(self.optimizer, self.fused_adam)
+        require_bf16_for_param_remainders(self.precision, self.fused_adam)
+        return self
+
+    @model_validator(mode="after")
     def _explicit_pack_size_needs_packing(self) -> Self:
         # Automodel reads packed_sequence_size only when packing is on, so a size set
         # against packing=false is silently ignored -- and the run is slower than asked for.
         if self.packed_sequence_size is not None and not self.sequence_packing:
             raise ValueError("packed_sequence_size requires sequence_packing=true.")
-        check_max_pixels_or_image_size(self.max_pixels, self.image_size is not None)
         return self
 
     @model_validator(mode="after")
@@ -658,6 +669,11 @@ class _TrainingBase(BaseModel):
             raise ValueError(
                 "freeze_modules and unfreeze_modules need training type partial_sft or partial_distillation, "
                 f"not {training_type.value}"
+            )
+        if self.unfreeze_modules and self.finetuning_type == FinetuningType.LORA:
+            raise ValueError(
+                "unfreeze_modules with LoRA needs a merged adapter (peft.merge): an unmerged adapter has nowhere "
+                "to keep the other trained weights"
             )
         return self
 
@@ -893,6 +909,7 @@ class CustomizationJobOutput(_CustomizationJobBase):
                     f"Tensor parallelism (tensor_parallel_size={tp}) is not supported for MoE models. "
                     f"When expert_parallel_size > 1 ({ep}), tensor_parallel_size must be 1."
                 )
+            _check_deepep_layout(training.backend.dispatcher if training.backend else None, ep, num_gpus_per_node)
 
         gb = training.batch_size
         mb = training.micro_batch_size

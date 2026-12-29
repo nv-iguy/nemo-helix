@@ -31,6 +31,7 @@ export const ROUTE_PARAMS = {
   dataDesignerJobName: 'dataDesignerJobName',
   sessionId: 'sessionId',
   anonymizerJobName: 'anonymizerJobName',
+  anonymizerEvaluateJobName: 'anonymizerEvaluateJobName',
   deploymentConfigName: 'deploymentConfigName',
   deploymentName: 'deploymentName',
   /** Side panel mode under deployments (e.g. `details`). */
@@ -77,6 +78,8 @@ export const ROUTES = {
      */
     newCustomizationJobScratch: `/workspaces/:${P.workspace}/fine-tune/new/scratch`,
     baseModels: `/workspaces/:${P.workspace}/base-models`,
+    /** Create Model form; `~new` so it can't collide with a model named `new`. */
+    baseModelsNew: `/workspaces/:${P.workspace}/base-models/~new`,
     /** Model detail page; with model details off, the catalog with that model's panel open */
     baseModelsModel: `/workspaces/:${P.workspace}/base-models/:${P.modelName}/:${P.modelTab}?`,
     evaluation: `/workspaces/:${P.workspace}/evaluation`,
@@ -105,8 +108,10 @@ export const ROUTES = {
     experimentDetail: `/workspaces/:${P.workspace}/experiment/:${P.experimentName}`,
     evaluationDetail: `/workspaces/:${P.workspace}/experiment/:${P.experimentName}/:${P.evaluationName}`,
     evaluationSessionDetail: `/workspaces/:${P.workspace}/experiment/:${P.experimentName}/:${P.evaluationName}/sessions/:${P.sessionId}`,
-    customizationJobList: `/workspaces/:${P.workspace}/fine-tune`,
-    customizationJobDetails: `/workspaces/:${P.workspace}/fine-tune/:${P.customizationJobName}`,
+    customization: `/workspaces/:${P.workspace}/fine-tune`,
+    customizationJobList: `/workspaces/:${P.workspace}/fine-tune/models`,
+    /** Under `jobs` so no job name can be shadowed by a tab (`new`, `models`). */
+    customizationJobDetails: `/workspaces/:${P.workspace}/fine-tune/jobs/:${P.customizationJobName}`,
     /** Nested under fine-tune so the Fine-tuning nav item stays active. */
     modelDetail: `/workspaces/:${P.workspace}/fine-tune/models/:${P.modelName}/:${P.modelTab}?`,
     modelAdapterDetail: `/workspaces/:${P.workspace}/fine-tune/models/:${P.modelName}/adapters/:${P.adapterName}/:${P.modelTab}?`,
@@ -146,16 +151,14 @@ export const ROUTES = {
     deploymentsNew: `/workspaces/:${P.workspace}/deployments/~new`,
     /** Deployments list with details side panel (deployment name + panel segment, e.g. `details`). */
     deploymentsDeployment: `/workspaces/:${P.workspace}/deployments/:${P.deploymentName}/:${P.deploymentPanelView}`,
-    intake: `/workspaces/:${P.workspace}/intake`,
-    intakeTraces: `/workspaces/:${P.workspace}/intake/traces`,
-    intakeSpans: `/workspaces/:${P.workspace}/intake/spans`,
     intakeSession: `/workspaces/:${P.workspace}/intake/sessions/:${P.sessionId}`,
     safeSynthesizer: `/workspaces/:${P.workspace}/safe-synthesizer`,
     safeSynthesizerNew: `/workspaces/:${P.workspace}/safe-synthesizer/new`,
     safeSynthesizerJob: `/workspaces/:${P.workspace}/safe-synthesizer/job/:${P.safeSynthesizerJobName}`,
     safeSynthesizerJobReport: `/workspaces/:${P.workspace}/safe-synthesizer/job/:${P.safeSynthesizerJobName}/report`,
-    dataDesignerJobList: `/workspaces/:${P.workspace}/data-designer`,
-    dataDesignerJobDetails: `/workspaces/:${P.workspace}/data-designer/:${P.dataDesignerJobName}`,
+    dataDesigner: `/workspaces/:${P.workspace}/data-designer`,
+    dataDesignerJobList: `/workspaces/:${P.workspace}/data-designer/jobs`,
+    dataDesignerJobDetails: `/workspaces/:${P.workspace}/data-designer/jobs/:${P.dataDesignerJobName}`,
     dataDesignerJobNew: `/workspaces/:${P.workspace}/data-designer/new`,
     dataDesignerJobBuild: `/workspaces/:${P.workspace}/data-designer/new/build`,
     /** Legacy job-creation form, not linked from any UI — reachable only by typing the URL. */
@@ -163,9 +166,9 @@ export const ROUTES = {
     anonymizer: `/workspaces/:${P.workspace}/anonymizer`,
     anonymizerNew: `/workspaces/:${P.workspace}/anonymizer/new`,
     anonymizerJob: `/workspaces/:${P.workspace}/anonymizer/:${P.anonymizerJobName}`,
+    anonymizerEvaluateJob: `/workspaces/:${P.workspace}/anonymizer/evaluations/:${P.anonymizerEvaluateJobName}`,
     secrets: `/workspaces/:${P.workspace}/secrets`,
     guardrails: `/workspaces/:${P.workspace}/guardrails`,
-    optimizer: `/workspaces/:${P.workspace}/optimizer`,
     optimizerInsight: `/workspaces/:${P.workspace}/optimizer/:${P.insightId}`,
     guardrailDetail: `/workspaces/:${P.workspace}/guardrails/:${P.guardrailConfigName}`,
     guardrailConfig: `/workspaces/:${P.workspace}/guardrails/:${P.guardrailConfigName}/config`,
@@ -176,8 +179,8 @@ export const ROUTES = {
     /** Workspace members and role-based access (Entities role bindings) */
     members: `/workspaces/:${P.workspace}/members`,
     agentsList: `/workspaces/:${P.workspace}/agents`,
-    assistantChat: `/workspaces/:${P.workspace}/dashboard/assistant`,
     agentDetail: `/workspaces/:${P.workspace}/agents/:${P.agentName}`,
+    agentSession: `/workspaces/:${P.workspace}/agents/:${P.agentName}/sessions/:${P.sessionId}`,
     agentEvaluationNew: `/workspaces/:${P.workspace}/agents/:${P.agentName}/evaluations/new`,
     agentDeploymentsList: `/workspaces/:${P.workspace}/agent-deployments`,
     agentDeploymentDetail: `/workspaces/:${P.workspace}/agent-deployments/:${P.agentDeploymentName}`,

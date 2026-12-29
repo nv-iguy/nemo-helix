@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -22,9 +23,11 @@ from fastapi import HTTPException, status
 from nemo_evals.api.dependencies import delegated_service_client
 from nemo_evals.api.schemas import MetricInline
 from nemo_evals.filesets import FilesetRef, download_dataset, download_dataset_sync
+from nemo_evals.job_grants import ResultPublishGrant, ResultType, encode
 from nemo_evals.jobs.agent_spec import target_agent_identity
 from nemo_evals.jobs.metric_resolution import (
     caller_model_read_authorizer,
+    calls_platform_agent_route,
     gateway_models_as_job,
     require_resolved_model_refs,
     resolve_metrics_to_inline,
@@ -32,12 +35,12 @@ from nemo_evals.jobs.metric_resolution import (
     to_runtime_bundle,
     unresolved_model_refs,
 )
-from nemo_evals.jobs.publication import publish_row_eval_result
+from nemo_evals.jobs.publication import EvalRowHeaders, publish_row_eval_result
 from nemo_evals.jobs.publication_spec import RowPublicationSpec
 from nemo_evals.jobs.result_persistence import persist_evaluate_result
 from nemo_evals.jobs.run_outcome import STATUS_DETAILS_KEY, RunOutcome, report_run_outcome, row_eval_outcome
 from nemo_evals.jobs.token_usage import report_row_evaluation_usage
-from nemo_evals.jobs.utils import async_client_from_sync_client, job_evaluator, run_with_isolated_async_client
+from nemo_evals.jobs.utils import async_client_from_sync_client, run_with_isolated_async_client
 from nemo_evals.metric_refs import MetricRefOrInline
 from nemo_evals.shared.metric_bundles.bundles import unbundle_metric
 from nemo_evals.shared.metric_bundles.inline import INLINE_KIND
@@ -63,7 +66,7 @@ from nhx_evals_sdk.values import (
 )
 from nhx_evals_sdk.values.multi_metric_results import BenchmarkEvaluationResult
 from nhx_evals_sdk.values.results import EvaluationResult
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +90,7 @@ RUN_METADATA_RESULT_NAME = "run-metadata"
 AGGREGATE_SCORES_FILE_NAME = "aggregate-scores.json"
 ROW_SCORES_FILE_NAME = "row-scores.jsonl"
 RUN_METADATA_FILE_NAME = "run-metadata.json"
+TAGGING_RUN_ID_FILE_NAME = "tagging-run-id"
 RESULT_IGNORE_PATTERNS = ["cache.db", "cache/"]
 
 
@@ -111,6 +115,25 @@ class EvaluationRunResult:
     artifact_url: str
     output: dict[str, object]
     outcome: RunOutcome
+    run_id: str | None = None
+
+
+def _tagging_run_id(ctx: JobContext) -> str:
+    """Return the run id of a run whose agent tags its traces, the same for every attempt of the job.
+
+    The eval session ids the agent tags its traces with derive from it. Its secret means only this job can name them;
+    the job id alone is visible to anyone who can see the job. It is kept in persistent storage, which every attempt
+    of a job shares, so a rerun tags and publishes under the same sessions instead of adding new ones. It is written
+    by rename, and an empty file, which a crash can still leave behind, counts as none.
+    """
+    path = ctx.storage.persistent / TAGGING_RUN_ID_FILE_NAME
+    if path.exists() and (stored := path.read_text(encoding="utf-8")):
+        return stored
+    run_id = f"{ctx.job_id}.{secrets.token_hex(16)}"
+    staged = path.with_name(f"{path.name}.tmp")
+    staged.write_text(run_id, encoding="utf-8")
+    staged.replace(path)
+    return run_id
 
 
 def _resolve_run_dataset(
@@ -181,11 +204,16 @@ def _validated_params(
 def _require_resolvable_publication_identity(
     publication: RowPublicationSpec | None, target: SubmitTargetSpec | None
 ) -> None:
-    # Publishing needs an agent name and only some targets carry one. Rejecting here makes it a
-    # 422 on submit rather than a failure discovered after the evaluation has already run — and
-    # without it a target that names nothing publishes every trajectory under an empty name.
+    # Publishing needs an identity to record, and only some targets carry one. Rejecting here makes
+    # it a 422 on submit rather than a failure discovered after the evaluation has already run — and
+    # without it a target that names nothing publishes every trajectory with no identity at all.
     intake = publication.intake if publication is not None else None
     if intake is None or intake.agent_name is not None:
+        return
+    if isinstance(target, ModelRef) or (isinstance(target, Model) and target.name.strip()):
+        # A model is evaluated as a model: it publishes under its model name alone, with no agent.
+        # A ``ModelRef`` has no name until the service resolves it, but it resolves to a ``Model``.
+        # An inline ``Model`` must already carry a name, or the run would publish with no identity.
         return
     if target_agent_identity(target)[0] is None:
         source = "an offline evaluation" if target is None else f"a {type(target).__name__} target"
@@ -290,6 +318,12 @@ class _EvaluateJobBase(NemoJob):
     input_spec_schema: ClassVar[type[BaseModel] | None] = EvaluateInputSpec
     spec_schema: ClassVar[type[BaseModel] | None] = EvaluateSpec
     job_collection_path: ClassVar[str | None] = "/evaluate/jobs"
+
+    @classmethod
+    def service_attributes(cls, spec: BaseModel, *, workspace: str, job_name: str | None) -> dict[str, JsonValue]:
+        """The grant that lets the Job publish its own evaluate record (see :mod:`nemo_evals.job_grants`)."""
+        del spec, workspace, job_name
+        return encode(ResultPublishGrant(result_type=ResultType.EVALUATE))
 
     @classmethod
     async def compile(
@@ -406,11 +440,23 @@ class _EvaluateJobBase(NemoJob):
         dataset: InlineDataset | Path,
     ) -> EvaluationRunResult:
         """Run the SDK evaluator and save the result files."""
+        from nemo_evals.jobs.job_evaluator import job_evaluator
+
         # Stamped here because the row evaluator records no timing at all and `EvaluationResult` has
         # nowhere to put it. Publication needs a start time that is a function of the run, not of
         # when it was published, or re-ingest duplicates spans instead of replacing them.
         started_at = datetime.now(UTC)
-        evaluator = job_evaluator(evaluate_secret_refs(spec))
+        publication = spec.publication.intake if spec.publication is not None else None
+        tags_agent_traces = (
+            isinstance(spec.target, AgentBase) and calls_platform_agent_route(spec.target) and publication is not None
+        )
+        run_id = _tagging_run_id(ctx) if tags_agent_traces and ctx.job_id else ctx.job_id
+        row_headers = (
+            EvalRowHeaders(run_id=run_id, spec=publication, workspace=ctx.workspace)
+            if tags_agent_traces and run_id and publication is not None
+            else None
+        )
+        evaluator = job_evaluator(evaluate_secret_refs(spec), row_headers=row_headers)
         params = resolve_params(spec.params, spec.target)
         metrics = [unbundle_metric(to_runtime_bundle(metric)) for metric in spec.metrics]
         require_resolved_model_refs(metrics, subject="EvaluateSpec")
@@ -454,9 +500,7 @@ class _EvaluateJobBase(NemoJob):
                     prompt_template=None,
                 )
         report_row_evaluation_usage(result, ctx.usage)
-        result_files = self._write_result_files(
-            result, ctx.storage.persistent, run_id=ctx.job_id, started_at=started_at
-        )
+        result_files = self._write_result_files(result, ctx.storage.persistent, run_id=run_id, started_at=started_at)
         artifact = ctx.results.save(DEFAULT_RESULT_NAME, result_files.full_result)
         ctx.results.save(AGGREGATE_SCORES_RESULT_NAME, result_files.aggregate_scores)
         ctx.results.save(ROW_SCORES_RESULT_NAME, result_files.row_scores)
@@ -466,6 +510,8 @@ class _EvaluateJobBase(NemoJob):
         outcome = row_eval_outcome(result)
         if outcome.failed:
             logger.error(outcome.message)
+        elif outcome.errored:
+            logger.warning(outcome.message)
         output: dict[str, object] = {
             "status": "failed" if outcome.failed else "completed",
             "artifact": artifact.model_dump(),
@@ -480,6 +526,7 @@ class _EvaluateJobBase(NemoJob):
             artifact_url=artifact.artifact_url,
             output=output,
             outcome=outcome,
+            run_id=run_id,
         )
 
     @staticmethod
@@ -520,6 +567,7 @@ class _EvaluateJobBase(NemoJob):
         started_at: datetime,
         intake: AsyncIntakeClient | None,
         output: dict[str, object],
+        run_id: str | None,
     ) -> None:
         """Publish the result if the spec requested it, mutating ``output`` with the outcome."""
 
@@ -532,7 +580,7 @@ class _EvaluateJobBase(NemoJob):
                 result,
                 spec=publication,
                 target=spec.target,
-                run_id=ctx.job_id,
+                run_id=run_id,
                 started_at=started_at,
                 workspace=ctx.workspace,
                 intake=intake,
@@ -564,6 +612,7 @@ class _EvaluateJobBase(NemoJob):
                 started_at=run.started_at,
                 intake=AsyncIntakeClient.from_client(async_client),
                 output=run.output,
+                run_id=run.run_id,
             )
         return run.output
 
@@ -609,5 +658,6 @@ class AsyncEvaluateJob(_EvaluateJobBase):
             started_at=run.started_at,
             intake=AsyncIntakeClient.from_client(async_client),
             output=run.output,
+            run_id=run.run_id,
         )
         return run.output

@@ -245,9 +245,11 @@ latency.
 User environments therefore *do* add startup time, and cannot be prebaked. Two things bound it:
 
 - The packaging format matters, but only via wheelhouse completeness. There are two
-  installs: Gym's per-server venv build reads `wheels/` through `UV_FIND_LINKS` (a
-  candidate pool — **an index is still enabled**, so a missing distribution is fetched
-  from it), and only NeMo-RL's later `install_environment_wheels` uses `--no-index`.
+  installs: Gym's per-server venv build reads the bundle through `UV_FIND_LINKS`, and
+  NeMo-RL's later `install_environment_wheels` uses `--no-index`. When an offline
+  bundle includes `server-wheels/`, the host names a local index so cached remote
+  index entries cannot take precedence over the bundled artifacts. Internet-enabled
+  runs retain their configured index.
   Both **`wheels-v1` and `adapter-wheels-v1` run under deny-default network policy**
   when `wheels/` covers the venv build. For `adapter-wheels-v1`, the converter resolves
   the environment and image-bundled agent harness together, builds source distributions
@@ -437,7 +439,7 @@ the uv cache + venv prefetch rather than via wheel images:
 - **Transformer-Engine** is the longest compile. It comes in with the `automodel` extra,
   which the GRPO policy worker needs, so it is built from source here.
 - **CPython is copied, not uv-managed.** RL uses `.python-version` to pin an exact patch
-  release. CPython 3.13.16 is copied from `python:3.13.16-slim-bookworm` into `/opt/cpython`
+  release. CPython 3.13.18 is copied from `python:3.13.18-slim-bookworm` into `/opt/cpython`
   (bookworm's OpenSSL 3.0 matches Ubuntu 24.04 on cuda-dl-base, while trixie _ssl
   needs OPENSSL_3.3.0 and does not import).
   `UV_PYTHON=/opt/cpython/bin/python3.13` overrides `.python-version` so worker venvs
@@ -545,9 +547,12 @@ repoints `UV_CACHE_DIR` at a writable per-user path, because `/opt/uv_cache` hol
 the trainer executes and must stay read-only (user-authored Gym environment code runs in
 this container). uv reads only `UV_CACHE_DIR` — there is no read-through to a second cache —
 and NeMo-Gym resolves its own cache by shelling out to `uv cache dir`
-(`nemo_rl/environments/nemo_gym.py`), which honours that same variable. So anything built on
-the node at runtime (Gym environment venvs, non-prefetched actors) starts from an **empty**
-cache and re-downloads.
+(`nemo_rl/environments/nemo_gym.py`), which honours that same variable. The training image
+seeds the per-user cache separately for the Gym servers an offline GRPO package starts from the
+image: `responses_api_models/vllm_model`, `resources_servers/math_with_judge` and
+`responses_api_agents/verifiers_agent`, each from its own `uv.lock` in the pinned Gym checkout
+(`docker/rl/scripts/sync-gym-server-caches.sh`). Its smoke build recreates those venvs with the
+network disabled. Other components cannot assume their dependencies are cached.
 
 That is the main argument for prefetching: a venv that is not baked in is not just
 un-materialized, it is rebuilt against a cold cache — which for the `automodel` tier would

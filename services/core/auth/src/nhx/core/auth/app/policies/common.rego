@@ -30,6 +30,10 @@ valid_service_principal(principal) if {
 # ServiceSystem when they have no explicit bindings in policy data (see static-authz.yaml).
 effective_roles(principal, workspace) := roles if {
 	valid_service_principal(principal)
+	role := data.authz.restricted_service_roles[principal]
+	roles := [role]
+} else := roles if {
+	valid_service_principal(principal)
 	explicit := object.get(object.get(data.authz.principals, principal, {}).workspaces, workspace, [])
 	count(explicit) > 0
 	roles := explicit
@@ -69,7 +73,7 @@ has_identity_permissions(principal, workspace, required_permissions, actor_side)
 # Returns undefined (not []) when the matched endpoint has no `callers` key, so
 # callers can treat absence as the default (PRINCIPAL) semantics — no new restriction.
 endpoint_callers(path, method) := callers if {
-	endpoint := normalize_endpoint(path)
+	endpoint := normalize_endpoint(path, method)
 	method_lower := lower(method)
 	callers := data.authz.endpoints[endpoint][method_lower].callers
 }
@@ -78,7 +82,7 @@ endpoint_callers(path, method) := callers if {
 # signal emitted for unruled or invalid plugin routes. Undefined (not false) otherwise so it
 # only fires where the marker is present.
 endpoint_denied(path, method) if {
-	endpoint := normalize_endpoint(path)
+	endpoint := normalize_endpoint(path, method)
 	data.authz.endpoints[endpoint][lower(method)].deny == true
 }
 
@@ -361,6 +365,32 @@ get_route_principals := get_actor_principals if {
 	count(selected_route_contract.actor_perms) > 0
 } else := get_subject_principals
 
+# Verified groups named like service principals must not pick up the implicit ServiceSystem role.
+service_shaped_actor_groups := {group |
+	some group in actor_group_principals
+	valid_service_principal(group)
+	group != extract_principal_id
+}
+
+# Direct caller's route permissions in "system". Service-shaped groups count only through
+# their explicit bindings.
+direct_system_permissions_satisfied if {
+	extract_on_behalf_of_principal_id == ""
+	principals := get_actor_principals - service_shaped_actor_groups
+	identity_permissions_satisfied(principals, "system", selected_route_contract.actor_perms, true)
+}
+
+direct_system_permissions_satisfied if {
+	extract_on_behalf_of_principal_id == ""
+	some group in service_shaped_actor_groups
+	roles := object.get(object.get(data.authz.principals, group, {}).workspaces, "system", [])
+	count(roles) > 0
+	every permission in selected_route_contract.actor_perms {
+		some role in roles
+		permission_satisfied(get_identity_role_permissions(role, group, true), permission)
+	}
+}
+
 # This capability is consumed only by the canonical Secret-value route. Generic
 # permission queries and global caller classification retain their existing rules.
 verified_delegated_secret_request if {
@@ -380,11 +410,51 @@ selected_actor_permissions_satisfied(workspace) if {
 	every permission in selected_route_contract.actor_perms {
 		permission in get_role_permissions("DelegatedService")
 	}
+} else if {
+	# A verified Job can satisfy the log-upload permission in its own workspace.
+	object.get(input, "verified_workload_delegation", false) == true
+	workspace != "-"
+	input.workload_job_workspace == workspace
+	is_string(extract_on_behalf_of_principal_id)
+	extract_on_behalf_of_principal_id != ""
+	selected_route_contract.actor_perms == ["jobs.logs.create"]
 }
 
 route_permissions_satisfied(workspace) if {
 	selected_actor_permissions_satisfied(workspace)
 	selected_subject_permissions_satisfied(workspace)
+}
+
+# This opt-in grant is tied to the Kubernetes actor's explicit workspace
+# binding. It does not confer generic entity permissions on that actor.
+route_permissions_satisfied(workspace) if {
+	object.get(input, "verified_workload_delegation", false) == true
+	workspace != "-"
+	input.nhx_workload_workspace == workspace
+	regex.match("^task-image-build-[a-f0-9]{16}-[0-9]+$", input.nhx_workload_job)
+	actor := extract_principal_id
+	regex.match("^system:serviceaccount:[a-z0-9][-a-z0-9]*:[a-z0-9][-a-z0-9.]*$", actor)
+	"TaskImageBuildRunner" in data.authz.principals[actor].workspaces[workspace]
+	task_image_build_entity_request(workspace)
+	subject_permissions_satisfied(workspace, ["evaluator.tasks.read", "evaluator.tasks.image-builds.create"])
+}
+
+task_image_build_entity_path(workspace) := path if {
+	prefix := concat("", ["/apis/entities/v2/workspaces/", workspace, "/entities/"])
+	base_path := split(extract_path, "?")[0]
+	startswith(base_path, prefix)
+	path := trim_prefix(base_path, prefix)
+}
+
+task_image_build_entity_request(workspace) if {
+	extract_method == "GET"
+	task_image_build_entity_path(workspace) == "task_revision"
+} else if {
+	extract_method == "GET"
+	regex.match("^(task|task_image_build)/[^/]+$", task_image_build_entity_path(workspace))
+} else if {
+	extract_method == "PUT"
+	regex.match("^task_image_build/by-id/[^/]+$", task_image_build_entity_path(workspace))
 }
 
 selected_subject_permissions_satisfied(workspace) if {
@@ -487,6 +557,15 @@ path_matches_pattern(path, pattern) if {
 		segment_matches(path_parts[trailing_start + j], suffix_parts[j])
 	}
 } else if {
+	# An explicit FastAPI path converter consumes one or more trailing segments.
+	endswith(pattern, "/{path:path}")
+	prefix_parts := split(trim_suffix(pattern, "/{path:path}"), "/")
+	path_parts := split(path, "/")
+	count(path_parts) > count(prefix_parts)
+	every i in numbers.range(0, count(prefix_parts) - 1) {
+		segment_matches(path_parts[i], prefix_parts[i])
+	}
+} else if {
 	# Standard matching: same number of segments, each must match
 	path_parts := split(path, "/")
 	pattern_parts := split(pattern, "/")
@@ -512,16 +591,14 @@ segment_matches(path_segment, pattern_segment) if {
 	path_segment != ""
 }
 
-# Normalize endpoint path by matching against defined endpoint patterns
+# Normalize endpoint path and method against defined endpoint patterns
 # Removes query parameters and matches path against configured endpoint patterns
 # Returns the matching pattern for looking up permissions and scopes
 # If multiple patterns match, returns the most specific one (fewest placeholders)
-normalize_endpoint(path) := pattern if {
+normalize_endpoint(path, method) := pattern if {
 	base_path := split(path, "?")[0]
-	matching_patterns := {p |
-		some p in object.keys(data.authz.endpoints)
-		path_matches_pattern(base_path, p)
-	}
+	path_patterns := patterns_for_path(base_path)
+	matching_patterns := patterns_for_method(path_patterns, method)
 
 	# Find the pattern with the fewest placeholders (most specific)
 	# Count placeholders by counting segments that start with {
@@ -540,6 +617,38 @@ normalize_endpoint(path) := pattern if {
 	pattern_scores[pattern] == min_score
 }
 
+# The HF metadata namespace is reserved before method selection, just as the
+# application registers its rejection route before the download catch-all.
+hf_metadata_prefix := "/apis/files/v2/hf/api/models/"
+
+hf_metadata_fallback := concat("", [hf_metadata_prefix, "{path:path}"])
+
+patterns_for_path(path) := metadata if {
+	startswith(path, hf_metadata_prefix)
+	metadata := {p |
+		some p in object.keys(data.authz.endpoints)
+		startswith(p, hf_metadata_prefix)
+		p != hf_metadata_fallback
+		path_matches_pattern(path, p)
+	}
+	count(metadata) > 0
+} else := {hf_metadata_fallback} if {
+	path == trim_suffix(hf_metadata_prefix, "/")
+} else := {hf_metadata_fallback} if {
+	startswith(path, hf_metadata_prefix)
+} else := {p |
+	some p in object.keys(data.authz.endpoints)
+	path_matches_pattern(path, p)
+}
+
+# FastAPI skips path matches that do not support the request method. If none
+# supports it, retain a known path so its missing method contract denies access
+# rather than entering the legacy unknown-path service/admin bypass.
+patterns_for_method(patterns, method) := supported if {
+	supported := {p | some p in patterns; data.authz.endpoints[p][lower(method)]}
+	count(supported) > 0
+} else := patterns
+
 # --- Request-scoped memoization -------------------------------------------------
 # extract_path and extract_method are 0-arg rules, and OPA caches complete-rule
 # results for the lifetime of a single query. normalize_endpoint scans every
@@ -549,7 +658,7 @@ normalize_endpoint(path) := pattern if {
 # The functions above are kept intact — the policy tests call them with explicit
 # paths/methods, which must not be tied to the live request path.
 endpoint_scan := e if {
-	e := normalize_endpoint(extract_path)
+	e := normalize_endpoint(extract_path, extract_method)
 } else := ""
 
 req_method_lower := lower(extract_method)

@@ -55,7 +55,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(s3_backend, "monotonic", lambda: now[0])
     storage = S3StorageImpl(S3StorageConfig(bucket="bucket", prefix="prefix", use_sdk_auth=True), {})
     credentials = AioCredentials("test", "upstream-secret")
-    monkeypatch.setattr(storage._session._session, "get_credentials", AsyncMock(return_value=credentials))
+    monkeypatch.setattr(storage._session, "get_credentials", AsyncMock(return_value=credentials))
     objects, versions, downloads, held_locks = {}, {}, [], set()
     permissions = {"versions": True, "content": True}
 
@@ -100,7 +100,7 @@ def env(monkeypatch, tmp_path):
     client.delete_object.side_effect = lambda Bucket, Key: objects.pop(Key, None)
     session_client = MagicMock()
     session_client.return_value.__aenter__.return_value = client
-    monkeypatch.setattr(storage._session, "client", session_client)
+    monkeypatch.setattr(storage._session, "create_client", session_client)
     upload_client = MagicMock()
     upload_client.upload_fileobj.side_effect = upload_fileobj
     upload_session = MagicMock()
@@ -158,6 +158,9 @@ def app(env, monkeypatch):
     app.state.service_configs = {FilesConfig: env.config}
     for dependency in (endpoints.get_entity_client, endpoints.get_nemo_client, endpoints.get_auth_client):
         app.dependency_overrides[dependency] = lambda: MagicMock()
+    app.dependency_overrides[endpoints.get_auth_client] = lambda: MagicMock(
+        scoped_workspace_id=MagicMock(return_value=None)
+    )
     fileset = SimpleNamespace(
         storage=env.storage.config, name="test", workspace="default", updated_at=None, custom_fields={}
     )

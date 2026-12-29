@@ -15,6 +15,7 @@ from unittest.mock import patch
 import click
 import httpx
 import pytest
+import respx
 import typer
 from nemo_agents_plugin.cli import (
     MAX_ETHOS_STAGED_BYTES,
@@ -26,18 +27,24 @@ from nemo_agents_plugin.cli import (
     _upload_ethos_fileset,
 )
 from nemo_agents_plugin.entities import AGENT_SPEC_FILENAME
+from nemo_fabric import FabricConfig
 from nemo_helix_plugin.client.client import NemoClient
 from typer.testing import CliRunner
 
 ClientT = TypeVar("ClientT", bound=NemoClient)
 
 
-class _ValidatedAgentConfig:
-    def __init__(self, config: dict[str, Any]) -> None:
-        self._config = config
-
-    def model_dump(self, *, exclude_none: bool = False) -> dict[str, Any]:
-        return self._config
+def _validation_result(config: dict[str, Any]) -> SimpleNamespace:
+    fabric_config = FabricConfig.model_validate(
+        {
+            "metadata": {"name": config["name"]},
+            "harness": {"adapter_id": "nvidia.fabric.hermes"},
+            "environment": {"workspace": "work", "artifacts": "records"},
+        }
+    )
+    return SimpleNamespace(
+        agent_config=SimpleNamespace(model_dump=lambda **kwargs: config), fabric_config=fabric_config
+    )
 
 
 class _FakeFilesResponse:
@@ -84,7 +91,7 @@ def _upload_ethos_snapshot(agent_root: Path, *, existing_paths: Sequence[str] = 
         _upload_ethos_fileset(
             agent_name="fabric-agent",
             workspace="default",
-            agent_root=agent_root,
+            artifacts=_collect_text_agent_artifacts(agent_root),
         )
 
     return uploaded, files.deleted
@@ -188,7 +195,17 @@ def test_run_starts_nat_server_for_nat_config(tmp_path: Path) -> None:
     with patch("nemo_agents_plugin.cli.run_command") as run:
         result = CliRunner().invoke(
             app,
-            ["run", "--agent-config", str(config), "--host", "127.0.0.1", "--port", "8081"],
+            [
+                "run",
+                "--agent-config",
+                str(config),
+                "--config-format",
+                "nat-workflow-v1",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8081",
+            ],
         )
 
     assert result.exit_code == 0, result.stderr
@@ -209,9 +226,10 @@ def test_run_starts_nat_server_for_nat_config(tmp_path: Path) -> None:
     )
 
 
-def test_run_starts_fabric_server_for_platform_config(tmp_path: Path) -> None:
+@pytest.mark.parametrize("tagged", [False, True])
+def test_run_starts_fabric_server_for_platform_config(tmp_path: Path, tagged: bool) -> None:
     config = tmp_path / "agent.yaml"
-    config.write_text("config_format: nemo-agents-spec-v1\nname: fabric-agent\n")
+    config.write_text(("config_format: nemo-agents-spec-v1\n" if tagged else "") + "name: fabric-agent\n")
 
     app = AgentsCLI().get_cli()
     with patch("nemo_agents_plugin.cli.run_command") as run:
@@ -236,6 +254,44 @@ def test_run_starts_fabric_server_for_platform_config(tmp_path: Path) -> None:
         check=True,
         cwd=tmp_path,
     )
+
+
+@pytest.mark.parametrize("command", ["register", "invoke", "run", "package"])
+def test_agent_commands_reject_conflicting_config_formats(tmp_path: Path, command: str) -> None:
+    config = tmp_path / "agent.yaml"
+    config.write_text("config_format: nemo-agents-spec-v1\nname: fabric-agent\n")
+    args = [command, "--agent" if command == "package" else "--agent-config", str(config)]
+    if command == "register":
+        args.extend(["--name", "fabric-agent"])
+    elif command == "invoke":
+        args.extend(["--input", "hello"])
+
+    result = CliRunner().invoke(AgentsCLI().get_cli(), [*args, "--config-format", "nat-workflow-v1"])
+
+    assert result.exit_code != 0
+    assert "--config-format must match config_format in the agent file" in result.stderr
+
+
+def test_platform_invoke_rejects_local_config_format() -> None:
+    result = CliRunner().invoke(
+        AgentsCLI().get_cli(),
+        ["invoke", "--agent", "registered", "--input", "hello", "--config-format", "nat-workflow-v1"],
+    )
+    assert result.exit_code == 2
+    assert "--config-format requires --agent-config" in result.stderr
+
+
+def test_local_invoke_explicit_nat_workflow(tmp_path: Path) -> None:
+    config = tmp_path / "workflow.yaml"
+    config.write_text("workflow:\n  _type: chat_completion\n")
+    with patch("nemo_agents_plugin.cli.run_command") as run:
+        result = CliRunner().invoke(
+            AgentsCLI().get_cli(),
+            ["invoke", "--agent-config", str(config), "--config-format", "nat-workflow-v1", "--input", "hello"],
+        )
+    assert result.exit_code == 0, result.stderr
+    run.assert_called_once()
+    assert run.call_args.args[0][:2] == ["nat", "run"]
 
 
 def test_run_rejects_empty_yaml_config(tmp_path: Path) -> None:
@@ -297,6 +353,30 @@ def test_agent_jobs_do_not_register_legacy_run_submit_verbs() -> None:
             legacy_result = CliRunner().invoke(app, [job_name, legacy_verb])
             assert legacy_result.exit_code == 2
             assert f"No such command '{legacy_verb}'" in legacy_result.output
+
+
+def test_evaluate_warns_on_submit_and_preserves_job_and_json_output() -> None:
+    from nemo_agents_plugin.jobs.evaluate_agent import EvaluateAgentJob
+    from nemo_helix_plugin.commands import add_job_commands
+
+    cli = AgentsCLI()
+    app = cli.get_cli()
+    add_job_commands(app, {"agents.evaluate": EvaluateAgentJob}, cli=cli)
+    with respx.mock as router:
+        submit = router.post("http://localhost:8080/apis/agents/v2/workspaces/default/jobs/evaluate").respond(
+            201, json={"name": "eval-1"}
+        )
+        result = CliRunner().invoke(app, ["evaluate", "--agent", "calc", "--eval-config", "config.yml"])
+        assert result.exit_code == 0, result.output
+        assert submit.call_count == 1
+        assert json.loads(submit.calls.last.request.content) == {"spec": {"agent": "calc", "eval_config": "config.yml"}}
+    assert json.loads(result.stdout) == {"name": "eval-1"}
+    assert "deprecated" in result.stderr
+    assert result.stderr.count("nemo evals agent-evaluate") == 1
+    explain = CliRunner().invoke(app, ["evaluate", "explain"])
+    assert explain.exit_code == 0, explain.output
+    assert "deprecated" not in explain.stderr
+    assert "nemo evals agent-evaluate" in explain.stdout
 
 
 def test_create_rejects_the_pre_register_config_form() -> None:
@@ -437,7 +517,9 @@ def test_register_resolves_default_model_placeholder(tmp_path, placeholder: str)
     import json as _json
 
     config = tmp_path / "agent.yml"
-    config.write_text(f"llms:\n  llm:\n    _type: openai\n    model_name: {placeholder}\n")
+    config.write_text(
+        f"config_format: nat-workflow-v1\nllms:\n  llm:\n    _type: openai\n    model_name: {placeholder}\n"
+    )
 
     captured: dict[str, Any] = {}
 
@@ -466,7 +548,7 @@ def test_register_resolves_default_model_placeholder(tmp_path, placeholder: str)
         ("null", "root must be a YAML mapping"),
         ("[]", "root must be a YAML mapping"),
         ("false", "root must be a YAML mapping"),
-        ("config_format: []", "Input should be a valid string"),
+        ("config_format: []", "unsupported config_format"),
         ("helix_registration:\n  reference: []", "Input should be a valid dictionary"),
         ("helix_registration:\n  default_inptu: hi", "Extra inputs are not permitted"),
         (
@@ -498,14 +580,15 @@ def test_register_reports_invalid_agent_config_without_traceback(tmp_path, confi
 
 
 @pytest.mark.parametrize("with_registration", [False, True])
-def test_register_validates_platform_agent_config_before_post(tmp_path, with_registration: bool) -> None:
+@pytest.mark.parametrize("tagged", [False, True])
+def test_register_validates_platform_agent_config_before_post(tmp_path, with_registration: bool, tagged: bool) -> None:
     import json as _json
 
     config = tmp_path / "agent.yaml"
     config.write_text(
         "\n".join(
             [
-                "config_format: nemo-agents-spec-v1",
+                "config_format: nemo-agents-spec-v1" if tagged else "",
                 "name: fabric-agent",
                 "default_harness: hermes",
                 "harnesses:",
@@ -549,7 +632,7 @@ def test_register_validates_platform_agent_config_before_post(tmp_path, with_reg
     async def _validate_platform_agent_config(config_dict: dict[str, Any], *, base_dir: Path):
         captured["validated_config"] = config_dict
         captured["base_dir"] = base_dir
-        return type("ValidationResult", (), {"agent_config": _ValidatedAgentConfig(normalized_config)})()
+        return _validation_result(normalized_config)
 
     def handler(req: httpx.Request) -> httpx.Response:
         captured["body"] = req.read()
@@ -570,7 +653,8 @@ def test_register_validates_platform_agent_config_before_post(tmp_path, with_reg
     assert result.exit_code == 0, result.stderr
     sent = _json.loads(captured["body"])
     assert captured["base_dir"] == tmp_path
-    assert captured["validated_config"]["config_format"] == "nemo-agents-spec-v1"
+    if tagged:
+        assert captured["validated_config"]["config_format"] == "nemo-agents-spec-v1"
     assert captured["validated_config"]["models"]["default"]["model"] == "user-default-model"
     # The block is lifted out before validation and sent as the agent's own fields.
     assert "helix_registration" not in captured["validated_config"]
@@ -589,7 +673,7 @@ def test_register_validates_platform_agent_config_before_post(tmp_path, with_reg
     mock_upload.assert_called_once_with(
         agent_name="fabric-agent",
         workspace="default",
-        agent_root=tmp_path,
+        artifacts=[(Path(config.name), config.read_bytes())],
     )
 
 
@@ -616,6 +700,12 @@ def test_register_fabric_uploads_ethos_fileset(
         )
     )
     (package / AGENT_SPEC_FILENAME).write_text("# Contract\n")
+    (package / ".env").write_text("SYNTHETIC_ONLY=1")
+    (package / ".helixignore").write_text("private.txt\n")
+    (package / "private.txt").write_text("local notes")
+    run_records = package / "records" / ".fabric"
+    run_records.mkdir(parents=True)
+    (run_records / "run-result.json").write_text("{}")
     (package / "skills").mkdir()
     (package / "skills" / "SKILL.md").write_text("# Bundle skill\n")
     if config_path == "../agent.yaml":
@@ -635,7 +725,7 @@ def test_register_fabric_uploads_ethos_fileset(
 
     async def _validate_platform_agent_config(config_dict: dict[str, Any], *, base_dir: Path):
         assert (base_dir / "skills" / "SKILL.md").read_text() == "# Bundle skill\n"
-        return type("ValidationResult", (), {"agent_config": _ValidatedAgentConfig(normalized_config)})()
+        return _validation_result(normalized_config)
 
     def handler(req: httpx.Request) -> httpx.Response:
         assert req.method == "POST"
@@ -772,7 +862,7 @@ def test_upload_ethos_fileset_preserves_remote_ethos_over_local(tmp_path: Path) 
         _upload_ethos_fileset(
             agent_name="fabric-agent",
             workspace="default",
-            agent_root=agent_root,
+            artifacts=_collect_text_agent_artifacts(agent_root),
         )
 
     assert remote == {"ETHOS.md": b"# Remote Ethos\n", "agent.yaml": b"name: fabric-agent\n"}
@@ -845,7 +935,7 @@ def test_register_fabric_rolls_back_agent_when_fileset_upload_fails(tmp_path) ->
 
     async def _validate_platform_agent_config(config_dict: dict[str, Any], *, base_dir: Path):
         del config_dict, base_dir
-        return type("ValidationResult", (), {"agent_config": _ValidatedAgentConfig(normalized_config)})()
+        return _validation_result(normalized_config)
 
     def handler(req: httpx.Request) -> httpx.Response:
         methods.append(req.method)
@@ -901,7 +991,7 @@ def test_register_fabric_reports_rollback_failure(tmp_path) -> None:
 
     async def _validate_platform_agent_config(config_dict: dict[str, Any], *, base_dir: Path):
         del config_dict, base_dir
-        return type("ValidationResult", (), {"agent_config": _ValidatedAgentConfig(normalized_config)})()
+        return _validation_result(normalized_config)
 
     def handler(req: httpx.Request) -> httpx.Response:
         if req.method == "POST":
@@ -940,6 +1030,7 @@ def test_register_nat_does_not_upload_ethos_fileset(tmp_path, with_reference: bo
         assert req.method == "POST"
         body = json.loads(req.content)
         assert body["config_format"] == "nat-workflow-v1"
+        assert "config_format" not in body["config"]
         assert "reference" not in body["config"]
         if with_reference:
             assert body["reference"] == {"container_image": "nvcr.io/my-org/agent:1.0"}
@@ -953,10 +1044,24 @@ def test_register_nat_does_not_upload_ethos_fileset(tmp_path, with_reference: bo
         patch("nemo_agents_plugin.cli._upload_ethos_fileset") as mock_upload,
         patch("nemo_agents_plugin.utils.get_default_model", return_value="nvidia-nemotron-3-super-v3"),
     ):
-        result = CliRunner().invoke(app, ["register", "--name", "calc", "--agent-config", str(config)])
+        result = CliRunner().invoke(
+            app, ["register", "--name", "calc", "--agent-config", str(config), "--config-format", "nat-workflow-v1"]
+        )
 
     assert result.exit_code == 0, result.stderr
     mock_upload.assert_not_called()
+
+
+def test_register_untagged_nat_workflow_explains_opt_in(tmp_path: Path) -> None:
+    config = tmp_path / "workflow.yml"
+    config.write_text("workflow:\n  _type: react_agent\n")
+    with patch("nemo_agents_plugin.cli._register_agent_from_validated_config") as register:
+        result = CliRunner().invoke(
+            AgentsCLI().get_cli(), ["register", "--name", "calc", "--agent-config", str(config)]
+        )
+    assert result.exit_code == 1
+    assert "--config-format nat-workflow-v1" in result.stderr
+    register.assert_not_called()
 
 
 def test_register_rejects_unsupported_config_format(tmp_path) -> None:
@@ -1034,7 +1139,8 @@ def test_invoke_timeout_error_message() -> None:
 
 
 @pytest.mark.parametrize("with_reference", [False, True])
-def test_local_invoke_runs_fabric_config_once(tmp_path: Path, with_reference: bool) -> None:
+@pytest.mark.parametrize("tagged", [False, True])
+def test_local_invoke_runs_fabric_config_once(tmp_path: Path, with_reference: bool, tagged: bool) -> None:
     import json as _json
 
     from nemo_agents_plugin.fabric.runtime import FabricRuntimeResult
@@ -1043,7 +1149,7 @@ def test_local_invoke_runs_fabric_config_once(tmp_path: Path, with_reference: bo
     config.write_text(
         "\n".join(
             [
-                "config_format: nemo-agents-spec-v1",
+                "config_format: nemo-agents-spec-v1" if tagged else "",
                 "name: fabric-agent",
                 "default_harness: hermes",
                 "harnesses:",
@@ -1093,6 +1199,38 @@ def test_local_invoke_runs_fabric_config_once(tmp_path: Path, with_reference: bo
     assert parsed["status"] == "succeeded"
     assert parsed["response"] == "hello"
     assert parsed["runtime_id"] == "runtime-1"
+
+
+def test_local_invoke_missing_dependency_exits_without_traceback(tmp_path: Path) -> None:
+    config = tmp_path / "agent.yaml"
+    config.write_text(
+        "\n".join(
+            [
+                "config_format: nemo-agents-spec-v1",
+                "name: fabric-agent",
+                "default_harness: deepagents",
+                "harnesses:",
+                "  deepagents:",
+                "    kind: deepagents",
+                "models:",
+                "  default:",
+                "    provider: openai",
+                "    model: openai/gpt-5.4",
+                "",
+            ]
+        )
+    )
+
+    async def _invoke_agent_config_once(agent_config: Any, inputs: list[Any], *, base_dir: Path):
+        raise ModuleNotFoundError("No module named 'deepagents'", name="deepagents")
+
+    app = AgentsCLI().get_cli()
+    with patch("nemo_agents_plugin.fabric.invocation.invoke_agent_config_once", _invoke_agent_config_once):
+        result = CliRunner().invoke(app, ["invoke", "--agent-config", str(config), "--input", "hello"])
+
+    assert result.exit_code == 1
+    assert "Missing dependency 'deepagents'" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 def test_local_invoke_fabric_config_exits_nonzero_on_failed_result(tmp_path: Path) -> None:
@@ -1223,6 +1361,8 @@ def test_deploy_forwards_environment_ref() -> None:
                 "subprocess",
                 "--environment",
                 "default/env1",
+                "--gateway-read-timeout-seconds",
+                "900",
                 "--no-wait",
             ],
         )
@@ -1233,6 +1373,7 @@ def test_deploy_forwards_environment_ref() -> None:
     body = _j.loads(captured["body"])
     assert body["agent"] == "a1"
     assert body["environment"] == "default/env1"
+    assert body["gateway_read_timeout_seconds"] == 900
 
 
 def _deployment_modes(subprocess_enabled: bool, *, default_image: bool) -> dict[str, Any]:
@@ -1563,6 +1704,69 @@ def test_compute_spec_create_and_list() -> None:
     assert _j.loads(captured["body"])["name"] == "big"
 
 
+def test_skill_create_list_and_delete() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured.setdefault("requests", []).append((req.method, req.url.path))
+        if req.method == "POST":
+            captured["body"] = json.loads(req.read())
+            return httpx.Response(201, json={"name": "code-review", "source": captured["body"]["source"]})
+        if req.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "name": "code-review",
+                        "workspace": "default",
+                        "source": {"fileset": "default/review-skills", "path": "code-review"},
+                    }
+                ],
+                "pagination": {
+                    "page": 1,
+                    "page_size": 1,
+                    "current_page_size": 1,
+                    "total_pages": 1,
+                    "total_results": 1,
+                },
+            },
+        )
+
+    app = AgentsCLI().get_cli()
+    with _install_mock_transport(handler):
+        create = CliRunner().invoke(
+            app,
+            [
+                "skills",
+                "create",
+                "code-review",
+                "--fileset",
+                "review-skills",
+                "--path",
+                "code-review",
+                "--description",
+                "Reviews a diff.",
+            ],
+        )
+        listing = CliRunner().invoke(app, ["skills", "list", "--output-format", "json"])
+        delete = CliRunner().invoke(app, ["skills", "delete", "code-review", "--yes"])
+
+    assert create.exit_code == 0, create.stderr
+    assert listing.exit_code == 0, listing.stderr
+    assert delete.exit_code == 0, delete.stderr
+    assert captured["body"] == {
+        "name": "code-review",
+        "description": "Reviews a diff.",
+        "source": {"fileset": "review-skills", "path": "code-review"},
+    }
+    skills = "/apis/agents/v2/workspaces/default/skills"
+    assert captured["requests"] == [("POST", skills), ("GET", skills), ("DELETE", f"{skills}/code-review")]
+    assert "code-review" in listing.stdout
+    assert "Skill 'code-review' deleted." in delete.stdout
+
+
 def test_environment_delete_confirmation() -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         assert req.method == "DELETE"
@@ -1756,6 +1960,7 @@ class TestExecuteContextDefaults:
     @staticmethod
     def _fill(kwargs: dict[str, Any], *, schema: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[Any]]:
         from nemo_agents_plugin import cli_context_defaults
+        from nemo_helix_plugin.agents import context_defaults
 
         looked_up: list[Any] = []
 
@@ -1765,7 +1970,7 @@ class TestExecuteContextDefaults:
 
         typer_ctx = typer.Context(click.Command("execute"), obj=_CLIState())
         configured = SimpleNamespace(default_model="default/big", fast_model="default/small")
-        with patch.object(cli_context_defaults, "get_context", lambda: configured):
+        with patch.object(context_defaults, "get_context", lambda: configured):
             spec = cli_context_defaults.spec_with_context_defaults(
                 typer_ctx,
                 {"spec": "{}", "spec_file": None, "workspace": None, **kwargs},
@@ -1805,6 +2010,40 @@ class TestExecuteContextDefaults:
 
         assert looked_up == []
         assert spec == {"agent": {"config": {}}}
+
+    def test_the_wrapper_fills_under_the_nemo_clis_context(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """``nemo`` hands commands an NhxContext, a click.Context but not a typer.Context; filling must still run."""
+        from nemo_agents_plugin import cli_context_defaults
+        from nemo_helix_ext.cli.core.help_formatter import NhxContext
+        from nemo_helix_plugin.agents import context_defaults
+
+        received: list[str] = []
+        group = typer.Typer()
+
+        @group.callback(invoke_without_command=True)
+        def submit(typer_ctx: typer.Context, spec: str = "{}", agent: str | None = None) -> None:
+            received.append(spec)
+
+        cli_context_defaults.fill_context_defaults_on_submit(group)
+        monkeypatch.setattr(
+            cli_context_defaults, "_get_agent_context_schema", lambda workspace, name: _ANALYST_TYPE["context_schema"]
+        )
+        configured = SimpleNamespace(default_model="default/big", fast_model="default/small")
+        monkeypatch.setattr(context_defaults, "get_context", lambda: configured)
+        assert group.registered_callback is not None and group.registered_callback.callback is not None
+
+        ctx = NhxContext(click.Command("execute"), obj=_CLIState())
+        assert not isinstance(ctx, typer.Context)
+        with ctx:
+            group.registered_callback.callback(
+                typer_ctx=ctx, spec=json.dumps({"context": {"target": "bot"}}), agent="a"
+            )
+
+        assert json.loads(received[0])["context"] == {
+            "target": "bot",
+            "model": "default/big",
+            "fast_model": "default/small",
+        }
 
     def test_execute_keeps_its_generated_flags(self) -> None:
         from nemo_agents_plugin.jobs.execute import ExecuteAgentJob

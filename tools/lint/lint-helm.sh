@@ -7,7 +7,6 @@ set -xeo pipefail
 
 HELM_FOLDER=${HELM_FOLDER:-k8s/helm}
 HELM_RELEASE_NAME=${HELM_RELEASE_NAME:-nemo-helix}
-HELM_ENVOY_IMAGE=${HELM_ENVOY_IMAGE:-docker.io/envoyproxy/envoy:v1.37.0}
 OPENSHIFT_VERSION=${OPENSHIFT_VERSION:-4.1.0}
 
 # Cache dir for kubeconform so schemas are downloaded once per run instead of per file
@@ -17,46 +16,6 @@ KUBECONFORM_CACHE="${KUBECONFORM_CACHE:-${PROJECT_ROOT}/.kubeconform-cache}"
 mkdir -p "${KUBECONFORM_CACHE}"
 lint_tmp=$(mktemp -d)
 trap 'rm -rf "${lint_tmp}"' EXIT
-
-validate_rendered_envoy_config() {
-  if ! command -v docker >/dev/null 2>&1; then
-    echo "Docker is unavailable; skipping Envoy config validation" >&2
-    return
-  fi
-
-  docker pull "${HELM_ENVOY_IMAGE}"
-
-  local envoy_config_map="${lint_tmp}/envoy-configmap.yaml"
-  local envoy_config="${lint_tmp}/envoy.yaml"
-
-  helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
-    --set platformConfig.auth.enabled=true \
-    --show-only templates/proxy/envoy-configmap.yaml \
-    > "${envoy_config_map}"
-
-  awk '
-    $0 == "  envoy.yaml: |" { in_block = 1; next }
-    in_block && /^  [^[:space:]][^:]*:/ { exit }
-    in_block {
-      if ($0 == "") {
-        print ""
-        next
-      }
-      if (substr($0, 1, 4) != "    ") {
-        print "unexpected indentation while extracting envoy.yaml: " $0 > "/dev/stderr"
-        exit 1
-      }
-      print substr($0, 5)
-    }
-  ' "${envoy_config_map}" > "${envoy_config}"
-  test -s "${envoy_config}"
-
-  docker run --rm \
-    -v "${envoy_config}:/etc/envoy/envoy.yaml:ro" \
-    "${HELM_ENVOY_IMAGE}" \
-    --mode validate \
-    -c /etc/envoy/envoy.yaml
-}
 
 # Fetch chart dependencies so subchart templates (e.g. postgresql) are available during lint/template
 helm dependency update "${HELM_FOLDER}"
@@ -123,7 +82,102 @@ for postgres_case in default disabled external; do
   reject_postgres_output '# Source: nemo-helix/templates/networking/postgres-networkpolicy.yaml' "${postgres_output}"
 done
 
-validate_rendered_envoy_config
+# LoRA API ingress stays limited to adapter-serving pods in the release namespace.
+model_adapters_policy=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+  -f "${HELM_FOLDER}/ci/37-api-model-adapters.yaml" \
+  --show-only templates/networking/api-networkpolicy.yaml)
+grep -Fq 'nhx.nvidia.com/managed-by: models-controller' <<<"${model_adapters_policy}"
+grep -Fq 'nhx.nvidia.com/models-role: server' <<<"${model_adapters_policy}"
+grep -Fq 'nhx.nvidia.com/lora-adapters: "true"' <<<"${model_adapters_policy}"
+grep -Fq 'port: 9443' <<<"${model_adapters_policy}"
+if grep -Fq 'namespaceSelector:' <<<"${model_adapters_policy}"; then
+  echo "LoRA API ingress unexpectedly allows other namespaces" >&2
+  exit 1
+fi
+model_adapters_disabled=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+  -f "${HELM_FOLDER}/ci/37-api-model-adapters.yaml" \
+  --set networkPolicies.api.modelAdapters.enabled=false \
+  --show-only templates/networking/api-networkpolicy.yaml)
+if grep -Fq 'ingress:' <<<"${model_adapters_disabled}"; then
+  echo "API ingress remains allowed with every ingress source disabled" >&2
+  exit 1
+fi
+
+# An explicit global runAsUser / runAsGroup wins over the chart's component defaults (1000, or 101 for Envoy).
+for template in \
+  api/api-deployment.yaml \
+  core/controller-deployment.yaml \
+  proxy/envoy-deployment.yaml \
+  platform-seed-job.yaml \
+  api-env-secret-generator.yaml; do
+  global_ids_output=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+    -f "${HELM_FOLDER}/ci/38-global-run-as-ids.yaml" \
+    --set platformConfig.auth.enabled=true \
+    --show-only "templates/${template}")
+  grep -Fq 'runAsUser: 2000' <<<"${global_ids_output}"
+  grep -Fq 'runAsGroup: 2000' <<<"${global_ids_output}"
+  if grep -Eq 'run(AsUser|AsGroup): (1000|101)$' <<<"${global_ids_output}"; then
+    echo "${template} ignores the global runAsUser / runAsGroup" >&2
+    exit 1
+  fi
+done
+
+# Components that default to RuntimeDefault resolve seccompProfile as a unit, never by recursive merge:
+# with no global profile they get RuntimeDefault, and a global Localhost profile applies with no
+# RuntimeDefault next to its localhostProfile.
+for template in \
+  api/api-deployment.yaml \
+  core/controller-deployment.yaml \
+  proxy/envoy-deployment.yaml \
+  platform-seed-job.yaml \
+  api-env-secret-generator.yaml; do
+  seccomp_default_output=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+    --set platformConfig.auth.enabled=true \
+    --show-only "templates/${template}")
+  if ! grep -Fq 'type: RuntimeDefault' <<<"${seccomp_default_output}"; then
+    echo "${template} does not default to the RuntimeDefault seccomp profile" >&2
+    exit 1
+  fi
+  seccomp_output=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+    -f "${HELM_FOLDER}/ci/39-global-localhost-seccomp.yaml" \
+    --set platformConfig.auth.enabled=true \
+    --show-only "templates/${template}")
+  if ! grep -Fq 'type: Localhost' <<<"${seccomp_output}" ||
+    ! grep -Fq 'localhostProfile: profiles/audit.json' <<<"${seccomp_output}" ||
+    grep -Fq 'RuntimeDefault' <<<"${seccomp_output}"; then
+    echo "${template} does not apply the global Localhost seccomp profile as a unit" >&2
+    exit 1
+  fi
+done
+
+# A component seccompProfile with a type overrides the global profile, and one without a type (only
+# localhostProfile) merges onto the global type.
+for component in api postgresql; do
+  case "${component}" in
+    api) component_template=templates/api/api-deployment.yaml ;;
+    postgresql) component_template=templates/postgres/postgres-statefulset.yaml ;;
+  esac
+  seccomp_override_output=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+    -f "${HELM_FOLDER}/ci/39-global-localhost-seccomp.yaml" \
+    --set "${component}.securityContext.seccompProfile.type=RuntimeDefault" \
+    --show-only "${component_template}")
+  if ! grep -Fq 'type: RuntimeDefault' <<<"${seccomp_override_output}" ||
+    grep -Fq 'localhostProfile:' <<<"${seccomp_override_output}"; then
+    echo "a ${component} seccompProfile type does not override the global seccomp profile" >&2
+    exit 1
+  fi
+  seccomp_partial_output=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+    -f "${HELM_FOLDER}/ci/39-global-localhost-seccomp.yaml" \
+    --set "${component}.securityContext.seccompProfile.localhostProfile=profiles/component.json" \
+    --show-only "${component_template}")
+  if ! grep -Fq 'type: Localhost' <<<"${seccomp_partial_output}" ||
+    ! grep -Fq 'localhostProfile: profiles/component.json' <<<"${seccomp_partial_output}"; then
+    echo "a ${component} localhostProfile override drops the global seccomp type" >&2
+    exit 1
+  fi
+done
+
+HELM_FOLDER="$HELM_FOLDER" HELM_RELEASE_NAME="$HELM_RELEASE_NAME" bash "$SCRIPT_DIR/helm/test-envoy.sh"
 
 # StatefulSet volumeClaimTemplates are immutable, so chart metadata must not change them.
 postgres_claim_tmp="${lint_tmp}/postgres-claim"
@@ -150,6 +204,16 @@ done
 
 diff -u "${postgres_claim_tmp}/claim-1.yaml" "${postgres_claim_tmp}/claim-2.yaml"
 diff -u "${postgres_claim_tmp}/claim-custom-1.yaml" "${postgres_claim_tmp}/claim-custom-2.yaml"
+
+# Even explicit null retains the removed key; migration requires omitting it.
+for puller in legacy-image null; do
+  if output=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+    --set "platformConfig.models.huggingface_model_puller=${puller}" 2>&1); then
+    echo "Helm accepted the removed models.huggingface_model_puller key" >&2
+    exit 1
+  fi
+  grep -Fq "models.huggingface_model_puller was removed. Delete it to use the platform's nhx-api image." <<<"${output}"
+done
 
 # Utilization-based autoscaling must reject missing CPU requests.
 api_autoscaling_output=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
@@ -279,6 +343,71 @@ opensandbox_ext_no_capable=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER
   exit 1
 }
 grep -Fq "opensandbox.composeServices.enabled needs sandboxClusterCapable" <<<"${opensandbox_ext_no_capable}"
+
+# Workload exchange grants pod reads in the release namespace.
+for workload_values in 35-workload-pod-reader.yaml 36-workload-pod-reader-existing-account.yaml; do
+  for token_review_compat in omitted true false; do
+    legacy_settings=()
+    if [ "${token_review_compat}" != omitted ]; then
+      legacy_settings=(--set "platformConfig.auth.oidc.workload.kubernetes_token_review_enabled=${token_review_compat}")
+    fi
+    workload_rbac=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+      -f "${HELM_FOLDER}/ci/${workload_values}" "${legacy_settings[@]}" \
+      --namespace workload-ci --show-only templates/api/workload-pod-reader-rbac.yaml)
+    grep -Fxq 'kind: Role' <<<"${workload_rbac}"
+    grep -Fxq 'kind: RoleBinding' <<<"${workload_rbac}"
+    grep -Fxq '    resources: ["pods"]' <<<"${workload_rbac}"
+    grep -Fxq '    verbs: ["get"]' <<<"${workload_rbac}"
+    test "$(grep -c '^  namespace: "workload-ci"$' <<<"${workload_rbac}")" = 2
+    if [ "${workload_values}" = 36-workload-pod-reader-existing-account.yaml ]; then
+      grep -Fq 'name: "existing-helix-api"' <<<"${workload_rbac}"
+    fi
+  done
+done
+
+for disabled_setting in platformConfig.auth.enabled=false api.enabled=false platformConfig.auth.oidc.workload=null; do
+  workload_output=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+    -f "${HELM_FOLDER}/ci/35-workload-pod-reader.yaml" --set "${disabled_setting}")
+  if grep -Fq '# Source: nemo-helix/templates/api/workload-pod-reader-rbac.yaml' <<<"${workload_output}"; then
+    echo "Unexpected workload pod-reader RBAC with ${disabled_setting}" >&2
+    exit 1
+  fi
+done
+
+# Workload identity auth auto-generates an RSA signing key Secret, protects upgrades,
+# and supports mounting a pre-existing Secret without generating one.
+token_signing_secret=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+  -f "${HELM_FOLDER}/ci/35-workload-pod-reader.yaml" \
+  --show-only templates/token-signing-secret.yaml)
+grep -Fq 'name: nemo-helix-token-signing' <<<"${token_signing_secret}"
+grep -Eq '^  private-key\.pem: "[A-Za-z0-9+/=]+"$' <<<"${token_signing_secret}"
+
+token_signing_upgrade_error=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+  -f "${HELM_FOLDER}/ci/35-workload-pod-reader.yaml" \
+  --is-upgrade --set envFromSecret=test-api-env \
+  --set postgresql.auth.existingSecret=test-pg 2>&1) && {
+  echo "Token signing accepted missing Secret on upgrade" >&2
+  exit 1
+}
+grep -Fq "token signing Secret" <<<"${token_signing_upgrade_error}"
+
+token_signing_existing=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+  -f "${HELM_FOLDER}/ci/38-token-signing-existing-secret.yaml" \
+  --is-upgrade --set envFromSecret=test-api-env \
+  --set postgresql.auth.existingSecret=test-pg)
+if grep -Fq '# Source: nemo-helix/templates/token-signing-secret.yaml' <<<"${token_signing_existing}"; then
+  echo "Unexpected generated token signing Secret with secrets.tokenSigning.existingSecret.name" >&2
+  exit 1
+fi
+test "$(grep -c 'secretName: "pre-existing-token-signing"' <<<"${token_signing_existing}")" = 3
+test "$(grep -c 'key: "signing.pem"' <<<"${token_signing_existing}")" = 3
+
+token_signing_manual=$(helm template "${HELM_RELEASE_NAME}" "${HELM_FOLDER}" \
+  -f "${HELM_FOLDER}/ci/21-api-extra-volumes.yaml")
+if grep -Fq '# Source: nemo-helix/templates/token-signing-secret.yaml' <<<"${token_signing_manual}"; then
+  echo "Unexpected generated token signing Secret when workload.token_private_key_file is manually configured" >&2
+  exit 1
+fi
 
 # Validate the Helm chart by rendering templates with all values files in ci/ directory
 VAP_API_VERSION=admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy
